@@ -86,7 +86,6 @@ func (o *CertDb) generateCertificates() error {
 	}
 
 	if err != nil {
-		// private key corrupted or not found, recreate and delete all public certificates
 		os.RemoveAll(filepath.Join(o.cache_dir, "*"))
 
 		key, err = rsa.GenerateKey(rand.Reader, 2048)
@@ -129,9 +128,9 @@ func (o *CertDb) generateCertificates() error {
 			Subject: pkix.Name{
 				Country:            []string{},
 				Locality:           []string{},
-				Organization:       []string{"Evilginx Signature Trust Co."},
+				Organization:       []string{"Acme Trust Services"},
 				OrganizationalUnit: []string{},
-				CommonName:         "Evilginx Super-Evil Root CA",
+				CommonName:         "Acme Trust Services Root CA",
 			},
 			NotBefore:             notBefore,
 			NotAfter:              notAfter,
@@ -190,7 +189,6 @@ func (o *CertDb) setUnmanagedSync(verbose bool) error {
 
 			var pemCnt, crtCnt, keyCnt int
 			for _, cf := range certFiles {
-				//log.Debug("%s", cf.Name())
 				if !cf.IsDir() {
 					switch strings.ToLower(filepath.Ext(cf.Name())) {
 					case ".pem":
@@ -251,7 +249,6 @@ func (o *CertDb) setUnmanagedSync(verbose bool) error {
 }
 
 func (o *CertDb) reloadCertificates() error {
-	// TODO: load private certificates from disk
 	return nil
 }
 
@@ -293,7 +290,7 @@ func (o *CertDb) getSelfSignedCertificate(host string, phish_host string, port i
 		template = x509.Certificate{
 			SerialNumber:          serialNumber,
 			Issuer:                x509ca.Subject,
-			Subject:               pkix.Name{Organization: []string{"Evilginx Signature Trust Co."}},
+			Subject:               pkix.Name{Organization: []string{"Acme Trust Services"}},
 			NotBefore:             time.Now(),
 			NotAfter:              time.Now().Add(time.Hour * 24 * 180),
 			KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
