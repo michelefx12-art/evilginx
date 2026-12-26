@@ -712,7 +712,7 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 									}
 									if ok_search {
 										for _, fp_f := range fp.force {
-											body, err = SetJSONVariable(body, fp_f.key, fp_f.value, fp_f.tp)
+											body, err = SetJSONVariable(body, fp_f.key, fp_f.value, fp_f.as_bool)
 											if err != nil {
 												log.Debug("force_post: got error: %s", err)
 											}
