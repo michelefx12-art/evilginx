@@ -73,9 +73,9 @@ type ForcePostSearch struct {
 }
 
 type ForcePostForce struct {
-	key   string `mapstructure:"key"`
-	value string `mapstructure:"value"`
-	tp    bool   `mapstructure:"tp"`
+	key     string
+	value   string
+	as_bool bool
 }
 
 type ForcePost struct {
@@ -190,7 +190,7 @@ type ConfigForcePostSearch struct {
 type ConfigForcePostForce struct {
 	Key   *string `mapstructure:"key"`
 	Value *string `mapstructure:"value"`
-	Tp    *bool   `mapstructure:"tp"`
+	Type  *string `mapstructure:"type"`
 }
 
 type ConfigForcePost struct {
@@ -735,15 +735,22 @@ func (p *Phishlet) LoadFromFile(site string, path string, customParams *map[stri
 					return fmt.Errorf("force_post: missing force `value` field")
 				}
 
-				tp := false
-				if op_f.Tp != nil {
-					tp = *op_f.Tp
+				as_bool := false
+				if op_f.Type != nil {
+					switch strings.ToLower(*op_f.Type) {
+					case "boolean":
+						as_bool = true
+					case "string", "":
+						as_bool = false
+					default:
+						return fmt.Errorf("force_post: unknown type %q — supported: boolean, string", *op_f.Type)
+					}
 				}
 
 				f_f := ForcePostForce{
-					key:   p.paramVal(*op_f.Key),
-					value: p.paramVal(*op_f.Value),
-					tp:    tp,
+					key:     p.paramVal(*op_f.Key),
+					value:   p.paramVal(*op_f.Value),
+					as_bool: as_bool,
 				}
 				fpf.force = append(fpf.force, f_f)
 			}
