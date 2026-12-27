@@ -78,6 +78,9 @@ type HttpProxy struct {
 	auto_filter_mimes []string
 	ip_mtx            sync.Mutex
 	session_mtx       sync.Mutex
+	fp_mtx            sync.Mutex
+	fp_rt             http.RoundTripper
+	fp_rt_fp          string
 }
 
 type ProxySession struct {
@@ -154,6 +157,11 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 
 	p.Proxy.Verbose = false
 
+	// validate upstream TLS fingerprint configuration at startup
+	if err := p.applyFingerprint(); err != nil {
+		log.Error("fingerprint: %v", err)
+	}
+
 	p.Proxy.NonproxyHandler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		req.URL.Scheme = "https"
 		req.URL.Host = req.Host
@@ -173,6 +181,16 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 			}
 			ctx.UserData = ps
 			hiblue := color.New(color.FgHiBlue)
+
+			// upstream uTLS fingerprint + HTTP/2, installed per-request because
+			// goproxy prefers ctx.RoundTripper over ctx.Proxy.Tr
+			if rt, err := p.getFingerprintRT(); err != nil {
+				log.Debug("fingerprint: %v", err)
+			} else if rt != nil {
+				ctx.RoundTripper = goproxy.RoundTripperFunc(func(r *http.Request, c *goproxy.ProxyCtx) (*http.Response, error) {
+					return rt.RoundTrip(r)
+				})
+			}
 
 			from_ip := strings.SplitN(req.RemoteAddr, ":", 2)[0]
 
@@ -857,6 +875,9 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 			req.Header.Del("X-Forwarded-Host")
 			req.Header.Del("X-Forwarded-Proto")
 			req.Header.Del("X-Real-IP")
+			req.Header.Del("Via")
+			req.Header.Del("X-GoProxy")
+			req.Header.Del("Proxy-Connection")
 			req.Header.Del(string([]byte{0x58, 0x2d, 0x45, 0x76, 0x69, 0x6c, 0x67, 0x69, 0x6e, 0x78}))
 			return req, nil
 		})
@@ -903,6 +924,9 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 				"X-Forwarded-Host",
 				"X-Forwarded-Proto",
 				"X-Real-IP",
+				"Via",
+				"X-GoProxy",
+				"Proxy-Connection",
 			}
 			for _, hdr := range rm_headers {
 				resp.Header.Del(hdr)
