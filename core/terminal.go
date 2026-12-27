@@ -19,9 +19,9 @@ import (
 	"strings"
 	"time"
 
-	"cachex/database"
-	"cachex/log"
-	"cachex/parser"
+	"github.com/kgretzky/evilginx2/database"
+	"github.com/kgretzky/evilginx2/log"
+	"github.com/kgretzky/evilginx2/parser"
 
 	"github.com/chzyer/readline"
 	"github.com/fatih/color"
@@ -335,7 +335,7 @@ func (t *Terminal) handleProxy(args []string) error {
 				return err
 			}
 			t.cfg.EnableProxy(true)
-			log.Important("you need to restart the service for the changes to take effect!")
+			log.Important("you need to restart evilginx for the changes to take effect!")
 			return nil
 		case "disable":
 			err := t.p.setProxy(false, t.p.cfg.proxyConfig.Type, t.p.cfg.proxyConfig.Address, t.p.cfg.proxyConfig.Port, t.p.cfg.proxyConfig.Username, t.p.cfg.proxyConfig.Password)
@@ -464,6 +464,8 @@ func (t *Terminal) handleSessions(args []string) error {
 
 				if len(s.CookieTokens) > 0 || len(s.BodyTokens) > 0 || len(s.HttpTokens) > 0 {
 					if len(s.BodyTokens) > 0 || len(s.HttpTokens) > 0 {
+						//var str_tokens string
+
 						tkeys := []string{}
 						tvals := []string{}
 
@@ -702,6 +704,7 @@ func (t *Terminal) handleLures(args []string) error {
 	yellow := color.New(color.FgYellow)
 	higreen := color.New(color.FgHiGreen)
 	green := color.New(color.FgGreen)
+	//hiwhite := color.New(color.FgHiWhite)
 	hcyan := color.New(color.FgHiCyan)
 	cyan := color.New(color.FgCyan)
 	dgray := color.New(color.FgHiBlack)
@@ -710,6 +713,7 @@ func (t *Terminal) handleLures(args []string) error {
 	pn := len(args)
 
 	if pn == 0 {
+		// list lures
 		t.output("%s", t.sprintLures())
 		return nil
 	}
@@ -801,6 +805,7 @@ func (t *Terminal) handleLures(args []string) error {
 						}
 
 					} else {
+						// params present
 						for n := 2; n < pn; n++ {
 							val := args[n]
 
@@ -1282,6 +1287,9 @@ func (t *Terminal) cookieTokensToJSON(tokens map[string]map[string]*database.Coo
 			}
 			if domain[:1] == "." {
 				c.HostOnly = false
+				// c.Domain = domain[1:] - bug support no longer needed
+				// NOTE: EditThisCookie was phased out in Chrome as it did not upgrade to manifest v3. The extension had a bug that I had to support to make the exported cookies work for !hostonly cookies.
+				// Use StorageAce extension from now on: https://chromewebstore.google.com/detail/storageace/cpbgcbmddckpmhfbdckeolkkhkjjmplo
 			} else {
 				c.HostOnly = true
 			}
@@ -1318,6 +1326,9 @@ func (t *Terminal) manageCertificates(verbose bool) {
 	if !t.p.developer {
 		if t.cfg.IsAutocertEnabled() {
 			hosts := t.p.cfg.GetActiveHostnames("")
+			//wc_host := t.p.cfg.GetWildcardHostname()
+			//hosts := []string{wc_host}
+			//hosts = append(hosts, t.p.cfg.GetActiveHostnames("")...)
 			if verbose {
 				log.Info("obtaining and setting up %d TLS certificates - please wait up to 60 seconds...", len(hosts))
 			}
@@ -1423,6 +1434,7 @@ func (t *Terminal) sprintLures() string {
 	cyan := color.New(color.FgCyan)
 	hcyan := color.New(color.FgHiCyan)
 	white := color.New(color.FgHiWhite)
+	//n := 0
 	cols := []string{"id", "phishlet", "hostname", "path", "redirector", "redirect_url", "paused", "og"}
 	var rows [][]string
 	for n, l := range t.cfg.lures {
@@ -1525,6 +1537,7 @@ func (t *Terminal) importParamsFromFile(base_url string, path string) ([]string,
 		for fs.Scan() {
 			n += 1
 			l := fs.Text()
+			// remove comments
 			if n := strings.Index(l, ";"); n > -1 {
 				l = l[:n]
 			}
@@ -1616,6 +1629,35 @@ func (t *Terminal) importParamsFromFile(base_url string, path string) ([]string,
 				ret_params = append(ret_params, map_params)
 			}
 		}
+
+		/*
+			r := json.NewDecoder(bufio.NewReader(f))
+
+			t, err := r.Token()
+			if err != nil {
+				return ret, ret_params, err
+			}
+			if s, ok := t.(string); ok && s == "[" {
+				for r.More() {
+					t, err := r.Token()
+					if err != nil {
+						return ret, ret_params, err
+					}
+
+					if s, ok := t.(string); ok && s == "{" {
+						for r.More() {
+							t, err := r.Token()
+							if err != nil {
+								return ret, ret_params, err
+							}
+
+
+						}
+					}
+				}
+			} else {
+				return ret, ret_params, fmt.Errorf("array of parameters not found")
+			}*/
 	}
 	return ret, ret_params, nil
 }
@@ -1751,6 +1793,7 @@ func (t *Terminal) sprintVar(k string, v string) string {
 
 func (t *Terminal) filterInput(r rune) (rune, bool) {
 	switch r {
+	// block CtrlZ feature
 	case readline.CharCtrlZ:
 		return r, false
 	}
