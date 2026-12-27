@@ -864,7 +864,7 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 		})
 
 	p.Proxy.OnResponse().
-			DoFunc(func(resp *http.Response, ctx *goproxy.ProxyCtx) *http.Response {
+				DoFunc(func(resp *http.Response, ctx *goproxy.ProxyCtx) *http.Response {
 			if resp == nil {
 				return nil
 			}
@@ -901,6 +901,10 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 				"X-XSS-Protection",
 				"X-Content-Type-Options",
 				"X-Frame-Options",
+				"X-Forwarded-For",
+				"X-Forwarded-Host",
+				"X-Forwarded-Proto",
+				"X-Real-IP",
 			}
 			for _, hdr := range rm_headers {
 				resp.Header.Del(hdr)
