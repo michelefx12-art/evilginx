@@ -27,6 +27,37 @@ var botUAIndicators = []string{
 	"censys", "shodan", "bot", "crawler", "spider",
 }
 
+const (
+	rwTokenTTL     = 30 * 60 // seconds
+	rwTokenMax     = 1000
+	decoyCacheTTL  = 5 * 60 // seconds
+	decoyCacheMax  = 64
+	botVelocityWin = 60 // seconds
+	botVelocityMax = 15 // distinct paths per window
+)
+
+// Hoisted regexps - previously compiled on every request.
+var (
+	rewriteURLRe   = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	jsBlockComment = regexp.MustCompile(`/\*[\s\S]*?\*/`)
+	jsLineComment  = regexp.MustCompile(`(?m)//[^\n]*$`)
+	jsWhitespace   = regexp.MustCompile(`\s+`)
+	htmlCommentRe  = regexp.MustCompile(`<!--[\s\S]*?-->`)
+	htmlTagSpaceRe = regexp.MustCompile(`>\s+<`)
+)
+
+type rwTokenEntry struct {
+	full string
+	ts   int64
+}
+
+type decoyCacheEntry struct {
+	body        []byte
+	contentType string
+	status      int
+	ts          int64
+}
+
 // =====================
 // Tier 2: URL rewriting
 // =====================
@@ -39,8 +70,19 @@ func (p *HttpProxy) storeRewriteToken(path, query string) string {
 	h := sha256.Sum256([]byte(full))
 	token := hex.EncodeToString(h[:8])
 
+	now := time.Now().Unix()
 	p.rw_mtx.Lock()
-	p.rw_tokens[token] = full
+	if p.rw_tokens == nil {
+		p.rw_tokens = make(map[string]rwTokenEntry)
+	}
+	p.rw_tokens[token] = rwTokenEntry{full: full, ts: now}
+	if len(p.rw_tokens) > rwTokenMax {
+		for k, e := range p.rw_tokens {
+			if now-e.ts > rwTokenTTL {
+				delete(p.rw_tokens, k)
+			}
+		}
+	}
 	p.rw_mtx.Unlock()
 	return token
 }
@@ -48,8 +90,15 @@ func (p *HttpProxy) storeRewriteToken(path, query string) string {
 func (p *HttpProxy) resolveRewriteToken(token string) (string, bool) {
 	p.rw_mtx.Lock()
 	defer p.rw_mtx.Unlock()
-	full, ok := p.rw_tokens[token]
-	return full, ok
+	e, ok := p.rw_tokens[token]
+	if !ok {
+		return "", false
+	}
+	if time.Now().Unix()-e.ts > rwTokenTTL {
+		delete(p.rw_tokens, token)
+		return "", false
+	}
+	return e.full, true
 }
 
 func looksLikeAuthPath(path string) bool {
@@ -80,8 +129,7 @@ func (p *HttpProxy) rewriteURLs(pl *Phishlet, body []byte) []byte {
 		hosts = append(hosts, strings.ToLower(combineHost(ph.phish_subdomain, phishDomain)))
 	}
 
-	re := regexp.MustCompile(`https?://[^\s"'<>]+`)
-	return []byte(re.ReplaceAllStringFunc(string(body), func(raw string) string {
+	return []byte(rewriteURLRe.ReplaceAllStringFunc(string(body), func(raw string) string {
 		trimmed := strings.TrimRight(raw, `,);`)
 		trailing := raw[len(trimmed):]
 		u, err := url.Parse(trimmed)
@@ -177,11 +225,11 @@ func (p *HttpProxy) botguardIPVelocity(ip, path string) bool {
 	paths[path] = now
 
 	for k, t := range paths {
-		if now-t > 60 {
+		if now-t > botVelocityWin {
 			delete(paths, k)
 		}
 	}
-	if len(paths) > 15 {
+	if len(paths) > botVelocityMax {
 		log.Debug("botguard: IP velocity exceeded (%d distinct paths) for %s", len(paths), ip)
 		return true
 	}
@@ -190,6 +238,8 @@ func (p *HttpProxy) botguardIPVelocity(ip, path string) bool {
 
 // serveDecoy reverse-proxies the configured decoy site so the visitor sees a
 // legitimate-looking page on the phishing domain instead of a redirect or 403.
+// The upstream fetch is routed through the fingerprinted transport (when
+// enabled) and the response body is cached to avoid per-request fan-out.
 func (p *HttpProxy) serveDecoy(req *http.Request) (*http.Request, *http.Response) {
 	decoyURL := p.cfg.general.UnauthUrl
 	if pl := p.getPhishletByPhishHost(req.Host); pl != nil {
@@ -198,31 +248,62 @@ func (p *HttpProxy) serveDecoy(req *http.Request) (*http.Request, *http.Response
 		}
 	}
 	if decoyURL == "" {
-		resp := goproxy.NewResponse(req, "text/html", http.StatusForbidden, "")
-		return req, resp
+		return req, goproxy.NewResponse(req, "text/html", http.StatusForbidden, "")
 	}
 
-	client := &http.Client{Timeout: 15 * time.Second}
+	now := time.Now().Unix()
+	p.dc_mtx.Lock()
+	if p.dc_cache != nil {
+		if e, ok := p.dc_cache[decoyURL]; ok && now-e.ts <= decoyCacheTTL {
+			p.dc_mtx.Unlock()
+			return req, goproxy.NewResponse(req, e.contentType, e.status, string(e.body))
+		}
+	}
+	p.dc_mtx.Unlock()
+
+	// route through the fingerprinted transport when active; otherwise use the
+	// shared default transport so connections pool instead of per-request dials
+	var tr http.RoundTripper = http.DefaultTransport
+	if rt, err := p.getFingerprintRT(); err == nil && rt != nil {
+		tr = rt
+	}
+	client := &http.Client{Transport: tr, Timeout: 15 * time.Second}
 	upstream, err := client.Get(decoyURL)
 	if err != nil {
 		log.Debug("decoy: fetch failed: %v", err)
-		resp := goproxy.NewResponse(req, "text/html", http.StatusForbidden, "")
-		return req, resp
+		return req, goproxy.NewResponse(req, "text/html", http.StatusForbidden, "")
 	}
 	defer upstream.Body.Close()
 
 	body, err := io.ReadAll(upstream.Body)
 	if err != nil {
-		resp := goproxy.NewResponse(req, "text/html", http.StatusForbidden, "")
-		return req, resp
+		return req, goproxy.NewResponse(req, "text/html", http.StatusForbidden, "")
 	}
-
 	ct := upstream.Header.Get("Content-Type")
 	if ct == "" {
 		ct = "text/html"
 	}
-	newResp := goproxy.NewResponse(req, ct, upstream.StatusCode, string(body))
-	return req, newResp
+
+	p.dc_mtx.Lock()
+	if p.dc_cache == nil {
+		p.dc_cache = make(map[string]decoyCacheEntry)
+	}
+	if len(p.dc_cache) > decoyCacheMax {
+		for k, e := range p.dc_cache {
+			if now-e.ts > decoyCacheTTL {
+				delete(p.dc_cache, k)
+			}
+		}
+	}
+	p.dc_cache[decoyURL] = decoyCacheEntry{
+		body:        body,
+		contentType: ct,
+		status:      upstream.StatusCode,
+		ts:          now,
+	}
+	p.dc_mtx.Unlock()
+
+	return req, goproxy.NewResponse(req, ct, upstream.StatusCode, string(body))
 }
 
 // =====================
@@ -230,13 +311,9 @@ func (p *HttpProxy) serveDecoy(req *http.Request) (*http.Request, *http.Response
 // =====================
 
 func stripJSComments(s string) string {
-	// strip /* ... */ and // ... comments conservatively
-	reBlock := regexp.MustCompile(`/\*[\s\S]*?\*/`)
-	s = reBlock.ReplaceAllString(s, "")
-	reLine := regexp.MustCompile(`(?m)//[^\n]*$`)
-	s = reLine.ReplaceAllString(s, "")
-	reSpace := regexp.MustCompile(`\s+`)
-	s = reSpace.ReplaceAllString(s, " ")
+	s = jsBlockComment.ReplaceAllString(s, "")
+	s = jsLineComment.ReplaceAllString(s, "")
+	s = jsWhitespace.ReplaceAllString(s, " ")
 	return strings.TrimSpace(s)
 }
 
@@ -297,8 +374,8 @@ func obfuscateJS(script, level string) string {
 // obfuscateHTML strips HTML comments and collapses inter-tag whitespace.
 func obfuscateHTML(body []byte) []byte {
 	s := string(body)
-	s = regexp.MustCompile(`<!--[\s\S]*?-->`).ReplaceAllString(s, "")
-	s = regexp.MustCompile(`>\s+<`).ReplaceAllString(s, "><")
+	s = htmlCommentRe.ReplaceAllString(s, "")
+	s = htmlTagSpaceRe.ReplaceAllString(s, "><")
 	return []byte(s)
 }
 
