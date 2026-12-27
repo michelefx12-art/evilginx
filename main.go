@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	_log "log"
 	"os"
 	"os/user"
@@ -9,10 +10,12 @@ import (
 	"regexp"
 
 	"github.com/caddyserver/certmagic"
-	"cachex/core"
-	"cachex/database"
-	"cachex/log"
+	"github.com/kgretzky/evilginx2/core"
+	"github.com/kgretzky/evilginx2/database"
+	"github.com/kgretzky/evilginx2/log"
 	"go.uber.org/zap"
+
+	"github.com/fatih/color"
 )
 
 var phishlets_dir = flag.String("p", "", "Phishlets directory path")
@@ -32,6 +35,22 @@ func joinPath(base_path string, rel_path string) string {
 	return ret
 }
 
+func showEvilginxProAd() {
+	lred := color.New(color.FgHiRed)
+	lyellow := color.New(color.FgHiYellow)
+	white := color.New(color.FgHiWhite)
+	message := fmt.Sprintf("%s %s: %s %s", lred.Sprint("Evilginx Pro"), white.Sprint("is finally out"), lyellow.Sprint("https://evilginx.com"), white.Sprint("(advanced phishing framework for red teams)"))
+	log.Info("%s", message)
+}
+
+func showEvilginxMasteryAd() {
+	lyellow := color.New(color.FgHiYellow)
+	white := color.New(color.FgHiWhite)
+	hcyan := color.New(color.FgHiCyan)
+	message := fmt.Sprintf("%s: %s %s", hcyan.Sprint("Evilginx Mastery Course"), lyellow.Sprint("https://academy.breakdev.org/evilginx-mastery"), white.Sprint("(learn how to create phishlets)"))
+	log.Info("%s", message)
+}
+
 func main() {
 	flag.Parse()
 
@@ -43,19 +62,20 @@ func main() {
 	exe_path, _ := os.Executable()
 	exe_dir := filepath.Dir(exe_path)
 
+	core.Banner()
+	showEvilginxProAd()
+	showEvilginxMasteryAd()
+
 	_log.SetOutput(log.NullLogger().Writer())
 	certmagic.Default.Logger = zap.NewNop()
 	certmagic.DefaultACME.Logger = zap.NewNop()
 
-	// ACME User-Agent override — do not send the default "CertMagic" UA
-	certmagic.UserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-
 	if *phishlets_dir == "" {
 		*phishlets_dir = joinPath(exe_dir, "./phishlets")
 		if _, err := os.Stat(*phishlets_dir); os.IsNotExist(err) {
-			*phishlets_dir = "/usr/share/cachex/phishlets/"
+			*phishlets_dir = "/usr/share/evilginx/phishlets/"
 			if _, err := os.Stat(*phishlets_dir); os.IsNotExist(err) {
-				log.Fatal("you need to provide the path to directory where your phishlets are stored: ./cachex -p <phishlets_path>")
+				log.Fatal("you need to provide the path to directory where your phishlets are stored: ./evilginx -p <phishlets_path>")
 				return
 			}
 		}
@@ -63,7 +83,7 @@ func main() {
 	if *redirectors_dir == "" {
 		*redirectors_dir = joinPath(exe_dir, "./redirectors")
 		if _, err := os.Stat(*redirectors_dir); os.IsNotExist(err) {
-			*redirectors_dir = "/usr/share/cachex/redirectors/"
+			*redirectors_dir = "/usr/share/evilginx/redirectors/"
 			if _, err := os.Stat(*redirectors_dir); os.IsNotExist(err) {
 				*redirectors_dir = joinPath(exe_dir, "./redirectors")
 			}
@@ -91,7 +111,7 @@ func main() {
 			log.Fatal("%v", err)
 			return
 		}
-		*cfg_dir = filepath.Join(usr.HomeDir, ".cachex")
+		*cfg_dir = filepath.Join(usr.HomeDir, ".evilginx")
 	}
 
 	config_path := *cfg_dir
@@ -170,3 +190,4 @@ func main() {
 
 	t.DoWork()
 }
+Full patch
