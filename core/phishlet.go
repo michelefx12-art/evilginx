@@ -132,6 +132,7 @@ type Phishlet struct {
 	intercept        []Intercept
 	customParams     map[string]string
 	isTemplate       bool
+	customUa         string
 }
 
 type ConfigParam struct {
@@ -223,6 +224,7 @@ type ConfigIntercept struct {
 type ConfigPhishlet struct {
 	Name        string             `mapstructure:"name"`
 	RedirectUrl string             `mapstructure:"redirect_url"`
+	CustomUa    string             `mapstructure:"custom_ua"`
 	Params      *[]ConfigParam     `mapstructure:"params"`
 	ProxyHosts  *[]ConfigProxyHost `mapstructure:"proxy_hosts"`
 	SubFilters  *[]ConfigSubFilter `mapstructure:"sub_filters"`
@@ -268,6 +270,7 @@ func (p *Phishlet) Clear() {
 	p.forcePost = []ForcePost{}
 	p.customParams = make(map[string]string)
 	p.isTemplate = false
+	p.customUa = ""
 }
 
 func (p *Phishlet) LoadFromFile(site string, path string, customParams *map[string]string) error {
@@ -365,6 +368,10 @@ func (p *Phishlet) LoadFromFile(site string, path string, customParams *map[stri
 				p.customParams[param.Name] = val
 			}
 		}
+	}
+
+	if fp.CustomUa != "" {
+		p.customUa = p.paramVal(fp.CustomUa)
 	}
 
 	if fp.ProxyHosts == nil {
