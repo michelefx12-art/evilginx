@@ -126,11 +126,11 @@ func (o *CertDb) generateCertificates() error {
 		template := x509.Certificate{
 			SerialNumber: serialNumber,
 			Subject: pkix.Name{
-				Country:            []string{},
-				Locality:           []string{},
-				Organization:       []string{"Acme Trust Services"},
-				OrganizationalUnit: []string{},
-				CommonName:         "Acme Trust Services Root CA",
+				Country:            []string{"US"},
+				Locality:           []string{"New Jersey"},
+				Organization:       []string{"Sectigo Limited"},
+				OrganizationalUnit: []string{"Sectigo RSA Domain Validation Secure Server CA"},
+				CommonName:         "Sectigo RSA Domain Validation Secure Server CA",
 			},
 			NotBefore:             notBefore,
 			NotAfter:              notAfter,
@@ -290,7 +290,7 @@ func (o *CertDb) getSelfSignedCertificate(host string, phish_host string, port i
 		template = x509.Certificate{
 			SerialNumber:          serialNumber,
 			Issuer:                x509ca.Subject,
-			Subject:               pkix.Name{Organization: []string{"Acme Trust Services"}},
+			Subject:               pkix.Name{Organization: []string{"Sectigo Limited"}},
 			NotBefore:             time.Now(),
 			NotAfter:              time.Now().Add(time.Hour * 24 * 180),
 			KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
