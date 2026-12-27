@@ -43,11 +43,6 @@ import (
 	"github.com/kgretzky/evilginx2/database"
 	"github.com/kgretzky/evilginx2/log"
 )
-
-const (
-	CONVERT_TO_ORIGINAL_URLS = 0
-	CONVERT_TO_PHISHING_URLS = 1
-)
 const (
 	CONVERT_TO_ORIGINAL_URLS = 0
 	CONVERT_TO_PHISHING_URLS = 1
