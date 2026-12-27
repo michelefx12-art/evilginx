@@ -74,6 +74,7 @@ type GeneralConfig struct {
 	HttpsPort    int    `mapstructure:"https_port" json:"https_port" yaml:"https_port"`
 	DnsPort      int    `mapstructure:"dns_port" json:"dns_port" yaml:"dns_port"`
 	Autocert     bool   `mapstructure:"autocert" json:"autocert" yaml:"autocert"`
+	Fingerprint  string `mapstructure:"fingerprint" json:"fingerprint" yaml:"fingerprint"`
 }
 
 type Config struct {
@@ -822,4 +823,23 @@ func (c *Config) GetGoPhishApiKey() string {
 
 func (c *Config) GetGoPhishInsecureTLS() bool {
 	return c.gophishConfig.InsecureTLS
+}
+
+func (c *Config) GetFingerprint() string {
+	if c.general.Fingerprint == "" {
+		return "off"
+	}
+	return c.general.Fingerprint
+}
+
+func (c *Config) SetFingerprint(fp string) bool {
+	if fp != "off" && !stringExists(fp, FINGERPRINT_TYPES) {
+		log.Error("invalid fingerprint type: %s (allowed: %v)", fp, append([]string{"off"}, FINGERPRINT_TYPES...))
+		return false
+	}
+	c.general.Fingerprint = fp
+	c.cfg.Set(CFG_GENERAL, c.general)
+	log.Info("tls fingerprint impersonation set to: %s", fp)
+	c.cfg.WriteConfig()
+	return true
 }
