@@ -40,8 +40,8 @@ import (
 	"github.com/inconshreveable/go-vhost"
 	http_dialer "github.com/mwitkow/go-http-dialer"
 
-	"cachex/database"
-	"cachex/log"
+	"github.com/kgretzky/evilginx2/database"
+	"github.com/kgretzky/evilginx2/log"
 )
 
 const (
@@ -50,7 +50,7 @@ const (
 )
 
 const (
-	HOME_DIR = ".cachex"
+	HOME_DIR = ".evilginx"
 )
 
 const (
@@ -845,8 +845,8 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 				}
 			}
 
-			// --- CACHEX_UA override + client hint strip + header removal ---
-			if ua := os.Getenv("CACHEX_UA"); ua != "" {
+			// --- EVILGINX_UA override + client hint strip + X-Evilginx removal ---
+			if ua := os.Getenv("EVILGINX_UA"); ua != "" {
 				req.Header.Set("User-Agent", ua)
 			}
 			for k := range req.Header {
@@ -862,8 +862,9 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 			req.Header.Del(string([]byte{0x58, 0x2d, 0x45, 0x76, 0x69, 0x6c, 0x67, 0x69, 0x6e, 0x78}))
 			return req, nil
 		})
-		p.Proxy.OnResponse().
-		DoFunc(func(resp *http.Response, ctx *goproxy.ProxyCtx) *http.Response {
+
+	p.Proxy.OnResponse().
+			DoFunc(func(resp *http.Response, ctx *goproxy.ProxyCtx) *http.Response {
 			if resp == nil {
 				return nil
 			}
