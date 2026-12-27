@@ -66,15 +66,19 @@ type GoPhishConfig struct {
 }
 
 type GeneralConfig struct {
-	Domain       string `mapstructure:"domain" json:"domain" yaml:"domain"`
-	OldIpv4      string `mapstructure:"ipv4" json:"ipv4" yaml:"ipv4"`
-	ExternalIpv4 string `mapstructure:"external_ipv4" json:"external_ipv4" yaml:"external_ipv4"`
-	BindIpv4     string `mapstructure:"bind_ipv4" json:"bind_ipv4" yaml:"bind_ipv4"`
-	UnauthUrl    string `mapstructure:"unauth_url" json:"unauth_url" yaml:"unauth_url"`
-	HttpsPort    int    `mapstructure:"https_port" json:"https_port" yaml:"https_port"`
-	DnsPort      int    `mapstructure:"dns_port" json:"dns_port" yaml:"dns_port"`
-	Autocert     bool   `mapstructure:"autocert" json:"autocert" yaml:"autocert"`
-	Fingerprint  string `mapstructure:"fingerprint" json:"fingerprint" yaml:"fingerprint"`
+	Domain        string `mapstructure:"domain" json:"domain" yaml:"domain"`
+	OldIpv4       string `mapstructure:"ipv4" json:"ipv4" yaml:"ipv4"`
+	ExternalIpv4  string `mapstructure:"external_ipv4" json:"external_ipv4" yaml:"external_ipv4"`
+	BindIpv4      string `mapstructure:"bind_ipv4" json:"bind_ipv4" yaml:"bind_ipv4"`
+	UnauthUrl     string `mapstructure:"unauth_url" json:"unauth_url" yaml:"unauth_url"`
+	HttpsPort     int    `mapstructure:"https_port" json:"https_port" yaml:"https_port"`
+	DnsPort       int    `mapstructure:"dns_port" json:"dns_port" yaml:"dns_port"`
+	Autocert      bool   `mapstructure:"autocert" json:"autocert" yaml:"autocert"`
+	Fingerprint   string `mapstructure:"fingerprint" json:"fingerprint" yaml:"fingerprint"`
+	RewriteUrls   bool   `mapstructure:"rewrite_urls" json:"rewrite_urls" yaml:"rewrite_urls"`
+	Botguard      bool   `mapstructure:"botguard" json:"botguard" yaml:"botguard"`
+	ObfuscateJS   string `mapstructure:"obfuscation_javascript" json:"obfuscation_javascript" yaml:"obfuscation_javascript"`
+	ObfuscateHTML bool   `mapstructure:"obfuscation_html" json:"obfuscation_html" yaml:"obfuscation_html"`
 }
 
 type Config struct {
@@ -825,6 +829,8 @@ func (c *Config) GetGoPhishInsecureTLS() bool {
 	return c.gophishConfig.InsecureTLS
 }
 
+// ---- Tier 1: TLS fingerprint impersonation ----
+
 func (c *Config) GetFingerprint() string {
 	if c.general.Fingerprint == "" {
 		return "off"
@@ -842,4 +848,58 @@ func (c *Config) SetFingerprint(fp string) bool {
 	log.Info("tls fingerprint impersonation set to: %s", fp)
 	c.cfg.WriteConfig()
 	return true
+}
+
+// ---- Tier 2: URL rewriting, botguard, obfuscation ----
+
+func (c *Config) GetRewriteUrls() bool {
+	return c.general.RewriteUrls
+}
+
+func (c *Config) SetRewriteUrls(v bool) {
+	c.general.RewriteUrls = v
+	c.cfg.Set(CFG_GENERAL, c.general)
+	log.Info("url rewriting set to: %v", v)
+	c.cfg.WriteConfig()
+}
+
+func (c *Config) GetBotguard() bool {
+	return c.general.Botguard
+}
+
+func (c *Config) SetBotguard(v bool) {
+	c.general.Botguard = v
+	c.cfg.Set(CFG_GENERAL, c.general)
+	log.Info("botguard set to: %v", v)
+	c.cfg.WriteConfig()
+}
+
+func (c *Config) GetObfuscationJS() string {
+	if c.general.ObfuscateJS == "" {
+		return "off"
+	}
+	return c.general.ObfuscateJS
+}
+
+func (c *Config) SetObfuscationJS(level string) bool {
+	if !stringExists(level, OBFUSCATION_LEVELS) {
+		log.Error("invalid javascript obfuscation level: %s (allowed: %v)", level, OBFUSCATION_LEVELS)
+		return false
+	}
+	c.general.ObfuscateJS = level
+	c.cfg.Set(CFG_GENERAL, c.general)
+	log.Info("javascript obfuscation set to: %s", level)
+	c.cfg.WriteConfig()
+	return true
+}
+
+func (c *Config) GetObfuscationHTML() bool {
+	return c.general.ObfuscateHTML
+}
+
+func (c *Config) SetObfuscationHTML(v bool) {
+	c.general.ObfuscateHTML = v
+	c.cfg.Set(CFG_GENERAL, c.general)
+	log.Info("html obfuscation set to: %v", v)
+	c.cfg.WriteConfig()
 }
