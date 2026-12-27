@@ -56,14 +56,14 @@ func (o *Nameserver) handleRequest(w dns.ResponseWriter, r *dns.Msg) {
 	}
 
 	soa := &dns.SOA{
-		Hdr:     dns.RR_Header{Name: pdom(o.cfg.general.Domain), Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 300},
+		Hdr:     dns.RR_Header{Name: pdom(o.cfg.general.Domain), Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 3600},
 		Ns:      "ns1." + pdom(o.cfg.general.Domain),
-		Mbox:    "hostmaster." + pdom(o.cfg.general.Domain),
+		Mbox:    "admin." + pdom(o.cfg.general.Domain),
 		Serial:  o.serial,
-		Refresh: 900,
+		Refresh: 7200,
 		Retry:   900,
-		Expire:  1800,
-		Minttl:  60,
+		Expire:  86400,
+		Minttl:  300,
 	}
 	m.Ns = []dns.RR{soa}
 
@@ -76,7 +76,7 @@ func (o *Nameserver) handleRequest(w dns.ResponseWriter, r *dns.Msg) {
 	case dns.TypeA:
 		log.Debug("DNS A: " + fqdn + " = " + o.cfg.general.ExternalIpv4)
 		rr := &dns.A{
-			Hdr: dns.RR_Header{Name: fqdn, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300},
+			Hdr: dns.RR_Header{Name: fqdn, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 3600},
 			A:   net.ParseIP(o.cfg.general.ExternalIpv4),
 		}
 		m.Answer = append(m.Answer, rr)
@@ -85,7 +85,7 @@ func (o *Nameserver) handleRequest(w dns.ResponseWriter, r *dns.Msg) {
 		if fqdn == pdom(o.cfg.general.Domain) {
 			for _, i := range []int{1, 2} {
 				rr := &dns.NS{
-					Hdr: dns.RR_Header{Name: pdom(o.cfg.general.Domain), Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 300},
+					Hdr: dns.RR_Header{Name: pdom(o.cfg.general.Domain), Rrtype: dns.TypeNS, Class: dns.ClassINET, Ttl: 3600},
 					Ns:  "ns" + strconv.Itoa(i) + "." + pdom(o.cfg.general.Domain),
 				}
 				m.Answer = append(m.Answer, rr)
