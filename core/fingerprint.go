@@ -1,9 +1,11 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"sync"
@@ -15,6 +17,9 @@ import (
 )
 
 var FINGERPRINT_TYPES = []string{"chrome", "firefox", "safari", "ios", "randomized"}
+
+// how long a failed h2 probe is remembered before retrying h2 for that host
+const h2ReprobeInterval = 10 * time.Minute
 
 func fingerprintHello(fp string) utls.ClientHelloID {
 	switch fp {
@@ -31,13 +36,60 @@ func fingerprintHello(fp string) utls.ClientHelloID {
 	}
 }
 
+// newFingerprintUConn builds a uTLS UConn with the requested ClientHello preset
+// and forces the ALPN list that actually goes on the wire.
+//
+// Presets for chrome/firefox/safari/ios carry their own baked-in ALPN extension
+// (["h2","http/1.1"]) that OVERRIDES Config.NextProtos while the preset is
+// applied. Passing NextProtos: ["http/1.1"] alone does not stop those presets
+// from advertising h2 - the HTTP/1.1 fallback transport would then end up
+// speaking HTTP/1.1 into an HTTP/2 connection ("malformed HTTP response").
+// To make the requested ALPN effective we materialise the preset as a
+// ClientHelloSpec, replace its ALPN extension, and apply it with HelloCustom.
+func newFingerprintUConn(rawConn net.Conn, host string, fp string, alpn []string) (*utls.UConn, error) {
+	cfg := &utls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         host,
+		NextProtos:         alpn,
+	}
+	hello := fingerprintHello(fp)
+
+	// HelloRandomized has no static spec; uTLS derives its (optional) ALPN
+	// extension from Config.NextProtos, so the plain path is correct here.
+	if fp == "randomized" {
+		return utls.UClient(rawConn, cfg, hello), nil
+	}
+
+	spec, err := utls.UTLSIdToSpec(hello)
+	if err != nil {
+		return nil, err
+	}
+	replaced := false
+	for i, ext := range spec.Extensions {
+		if _, ok := ext.(*utls.ALPNExtension); ok {
+			spec.Extensions[i] = &utls.ALPNExtension{AlpnProtocols: alpn}
+			replaced = true
+		}
+	}
+	if !replaced && len(alpn) > 0 {
+		spec.Extensions = append(spec.Extensions, &utls.ALPNExtension{AlpnProtocols: alpn})
+	}
+
+	uc := utls.UClient(rawConn, cfg, utls.HelloCustom)
+	if err := uc.ApplyPreset(&spec); err != nil {
+		return nil, err
+	}
+	return uc, nil
+}
+
 // utlsDialContext dials raw TCP (through the configured proxy dialer when
 // present) and wraps the connection in a uTLS client using the given
-// ClientHello preset. alpn is applied explicitly so the HTTP/1.1 fallback path
-// never advertises "h2" (which would cause http.Transport to frame h1 over an
-// h2 connection - a silent, hard-to-debug breakage).
-func utlsDialContext(proxyDial func(network, addr string) (net.Conn, error), fp string, alpn []string) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	hello := fingerprintHello(fp)
+// ClientHello preset with the exact ALPN list requested.
+//
+// When requireH2 is true the handshake must negotiate h2 - otherwise the dial
+// fails immediately instead of letting http2.Transport write the HTTP/2
+// preface into an HTTP/1.1 connection.
+func utlsDialContext(proxyDial func(network, addr string) (net.Conn, error), fp string, alpn []string, requireH2 bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, _, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -52,57 +104,92 @@ func utlsDialContext(proxyDial func(network, addr string) (net.Conn, error), fp 
 		if err != nil {
 			return nil, err
 		}
-		uc := utls.UClient(rawConn, &utls.Config{
-			InsecureSkipVerify: true,
-			ServerName:         host,
-			NextProtos:         alpn,
-		}, hello)
+		uc, err := newFingerprintUConn(rawConn, host, fp, alpn)
+		if err != nil {
+			rawConn.Close()
+			return nil, err
+		}
 		if err := uc.HandshakeContext(ctx); err != nil {
 			rawConn.Close()
 			return nil, err
+		}
+		if requireH2 {
+			if cs := uc.ConnectionState(); cs.NegotiatedProtocol != "h2" {
+				uc.Close()
+				return nil, fmt.Errorf("fingerprint: server did not negotiate h2 (got %q)", cs.NegotiatedProtocol)
+			}
 		}
 		return uc, nil
 	}
 }
 
+type h2Probe struct {
+	ok bool
+	at time.Time
+}
+
 // hybridRoundTripper prefers HTTP/2 (uTLS-dialed) and falls back to HTTP/1.1
-// per host. The h2 decision is cached per hostname so a target that does not
-// support h2 does not pay the failed-attempt cost on every request.
+// per host. The h2 decision is cached per hostname with a TTL so a transient
+// h2 failure does not pin the host to the h1 path forever.
 type hybridRoundTripper struct {
 	h1   *http.Transport
 	h2   *http2.Transport
 	mu   sync.Mutex
-	seen map[string]bool
+	seen map[string]h2Probe
 }
 
 func (rt *hybridRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	host := req.URL.Hostname()
+
 	rt.mu.Lock()
-	h2ok, known := rt.seen[host]
+	st, known := rt.seen[host]
 	rt.mu.Unlock()
-	if known && !h2ok {
+
+	tryH2 := !known || st.ok || time.Since(st.at) > h2ReprobeInterval
+	if !tryH2 {
 		return rt.h1.RoundTrip(req)
 	}
+
+	// Buffer the body once so an h2 failure can be retried over h1 without
+	// losing it. Without this, a POST whose body was consumed by the failed h2
+	// attempt is replayed with an empty body (credential posts silently die).
+	var bodyBytes []byte
+	hasBody := req.Body != nil && req.Body != http.NoBody
+	if hasBody {
+		var err error
+		bodyBytes, err = io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		req.Body.Close()
+		req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		req.ContentLength = int64(len(bodyBytes))
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(bodyBytes)), nil
+		}
+	}
+
 	resp, err := rt.h2.RoundTrip(req)
 	if err == nil {
-		if !known {
-			rt.mu.Lock()
-			rt.seen[host] = true
-			rt.mu.Unlock()
-		}
+		rt.mu.Lock()
+		rt.seen[host] = h2Probe{ok: true, at: time.Now()}
+		rt.mu.Unlock()
 		return resp, nil
 	}
-	if !known {
-		rt.mu.Lock()
-		rt.seen[host] = false
-		rt.mu.Unlock()
+
+	rt.mu.Lock()
+	rt.seen[host] = h2Probe{ok: false, at: time.Now()}
+	rt.mu.Unlock()
+
+	if hasBody {
+		req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 	}
 	return rt.h1.RoundTrip(req)
 }
 
 func newFingerprintedRoundTripper(proxyDial func(network, addr string) (net.Conn, error), fp string) http.RoundTripper {
-	dialH1 := utlsDialContext(proxyDial, fp, []string{"http/1.1"})
-	dialH2 := utlsDialContext(proxyDial, fp, []string{"h2", "http/1.1"})
+	dialH1 := utlsDialContext(proxyDial, fp, []string{"http/1.1"}, false)
+	dialH2 := utlsDialContext(proxyDial, fp, []string{"h2", "http/1.1"}, true)
 
 	h1 := &http.Transport{
 		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
@@ -118,7 +205,7 @@ func newFingerprintedRoundTripper(proxyDial func(network, addr string) (net.Conn
 			return dialH2(ctx, network, addr)
 		},
 	}
-	return &hybridRoundTripper{h1: h1, h2: h2, seen: make(map[string]bool)}
+	return &hybridRoundTripper{h1: h1, h2: h2, seen: make(map[string]h2Probe)}
 }
 
 // getFingerprintRT returns the cached, fingerprinted RoundTripper for the
