@@ -191,8 +191,10 @@ func newFingerprintedRoundTripper(proxyDial func(network, addr string) (net.Conn
 	dialH1 := utlsDialContext(proxyDial, fp, []string{"http/1.1"}, false)
 	dialH2 := utlsDialContext(proxyDial, fp, []string{"h2", "http/1.1"}, true)
 
+	// When DialTLSContext is set, net/http ignores TLSClientConfig — the
+	// custom dial performs the handshake itself (via uTLS). Keeping
+	// TLSClientConfig here would be a no-op and misleading.
 	h1 := &http.Transport{
-		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
 		DialTLSContext:        dialH1,
 		MaxIdleConns:          100,
 		MaxIdleConnsPerHost:   8,
@@ -209,8 +211,13 @@ func newFingerprintedRoundTripper(proxyDial func(network, addr string) (net.Conn
 }
 
 // getFingerprintRT returns the cached, fingerprinted RoundTripper for the
-// currently configured type, or nil when fingerprinting is disabled. The
-// instance is rebuilt only when the configured type changes.
+// currently configured type, or nil when fingerprinting is disabled.
+//
+// [FIX 4] Proxy dialer state participates in the cache key so that
+// `config proxy ...` changes after the RT is built invalidate the cache and
+// rebuild with the new dialer. Without this, enabling a proxy at runtime after
+// fingerprinting was already active would silently keep using the old (or nil)
+// dialer until the process was restarted.
 func (p *HttpProxy) getFingerprintRT() (http.RoundTripper, error) {
 	p.fp_mtx.Lock()
 	defer p.fp_mtx.Unlock()
@@ -222,15 +229,20 @@ func (p *HttpProxy) getFingerprintRT() (http.RoundTripper, error) {
 	if !stringExists(fp, FINGERPRINT_TYPES) {
 		return nil, fmt.Errorf("invalid fingerprint type: %s", fp)
 	}
-	if p.fp_rt != nil && p.fp_rt_fp == fp {
+
+	var proxyDial func(network, addr string) (net.Conn, error)
+	proxyKey := "direct"
+	if p.Proxy != nil && p.Proxy.Tr != nil && p.Proxy.Tr.Dial != nil {
+		proxyDial = p.Proxy.Tr.Dial
+		proxyKey = fmt.Sprintf("proxy:%p", proxyDial)
+	}
+
+	cacheKey := fp + "|" + proxyKey
+	if p.fp_rt != nil && p.fp_rt_fp == cacheKey {
 		return p.fp_rt, nil
 	}
-	var proxyDial func(network, addr string) (net.Conn, error)
-	if p.Proxy != nil && p.Proxy.Tr != nil {
-		proxyDial = p.Proxy.Tr.Dial
-	}
 	p.fp_rt = newFingerprintedRoundTripper(proxyDial, fp)
-	p.fp_rt_fp = fp
+	p.fp_rt_fp = cacheKey
 	return p.fp_rt, nil
 }
 
