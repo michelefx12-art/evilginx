@@ -82,9 +82,11 @@ type HttpProxy struct {
 	fp_rt             http.RoundTripper
 	fp_rt_fp          string
 	rw_mtx            sync.Mutex
-	rw_tokens         map[string]string
+	rw_tokens         map[string]rwTokenEntry
 	bg_mtx            sync.Mutex
 	bg_ip_paths       map[string]map[string]int64
+	dc_mtx            sync.Mutex
+	dc_cache          map[string]decoyCacheEntry
 }
 
 type ProxySession struct {
@@ -136,8 +138,9 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 		ip_whitelist:      make(map[string]int64),
 		ip_sids:           make(map[string]string),
 		auto_filter_mimes: []string{"text/html", "application/json", "application/javascript", "text/javascript", "application/x-javascript"},
-		rw_tokens:         make(map[string]string),
+		rw_tokens:         make(map[string]rwTokenEntry),
 		bg_ip_paths:       make(map[string]map[string]int64),
+		dc_cache:          make(map[string]decoyCacheEntry),
 	}
 
 	p.Server = &http.Server{
@@ -236,6 +239,10 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 			if strings.HasPrefix(req.URL.Path, "/r/") {
 				if orig, ok := p.resolveRewriteToken(req.URL.Path[3:]); ok {
 					if u, err := url.Parse(orig); err == nil {
+						if r_host, ok := p.replaceHostWithOriginal(u.Host); ok {
+							req.Host = r_host
+							req.URL.Host = r_host
+						}
 						req.URL.Path = u.Path
 						req.URL.RawQuery = u.RawQuery
 					}
@@ -1200,6 +1207,9 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 				}
 
 				resp.Body = ioutil.NopCloser(bytes.NewBuffer([]byte(body)))
+			} else {
+				// ReadAll failed — restore whatever was read so the client doesn't get an empty body
+				resp.Body = ioutil.NopCloser(bytes.NewBuffer(body))
 			}
 
 			if pl != nil && len(pl.authUrls) > 0 && ps.SessionId != "" {
