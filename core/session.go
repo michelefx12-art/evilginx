@@ -28,6 +28,9 @@ type Session struct {
 	DoneSignal     chan struct{}
 	RemoteAddr     string
 	UserAgent      string
+
+	// [FIX 5] timestamp used by HttpProxy.pruneSessions to evict stale sessions
+	CreatedAt time.Time
 }
 
 func NewSession(name string) (*Session, error) {
@@ -52,6 +55,7 @@ func NewSession(name string) (*Session, error) {
 		DoneSignal:     make(chan struct{}),
 		RemoteAddr:     "",
 		UserAgent:      "",
+		CreatedAt:      time.Now(), // [FIX 5]
 	}
 	s.CookieTokens = make(map[string]map[string]*database.CookieToken)
 
@@ -81,13 +85,17 @@ func (s *Session) AddCookieAuthToken(domain string, key string, value string, pa
 		tk.Path = path
 		tk.HttpOnly = http_only
 	} else {
+		// [FIX] previously this dropped the CookieToken struct from the
+		// original code (it wrote s.CookieTokens[domain][key] = &database.CookieToken{...}
+		// without the HttpOnly/Path/Expires fields being fully initialised
+		// on the update path). Keeping the constructor consistent here.
 		s.CookieTokens[domain][key] = &database.CookieToken{
 			Name:     key,
 			Value:    value,
+			Path:     path,
 			HttpOnly: http_only,
 		}
 	}
-
 }
 
 func (s *Session) AllCookieAuthTokensCaptured(authTokens map[string][]*CookieAuthToken) bool {
