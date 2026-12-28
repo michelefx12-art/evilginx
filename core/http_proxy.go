@@ -53,10 +53,9 @@ const (
 	httpReadTimeout  = 45 * time.Second
 	httpWriteTimeout = 45 * time.Second
 
-	// [FIX 5] session/IP table pruning interval
-	pruneInterval  = 10 * time.Minute
-	sessionMaxAge  = 2 * time.Hour
-	ipMaxAge       = 30 * time.Minute
+	// [FIX 5] IP whitelist pruning interval
+	pruneInterval = 10 * time.Minute
+	ipMaxAge      = 30 * time.Minute
 )
 
 // original borrowed from Modlishka project (https://github.com/drk1wi/Modlishka)
@@ -205,12 +204,6 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 			if rt, err := p.getFingerprintRT(); err != nil {
 				log.Debug("fingerprint: %v", err)
 			} else if rt != nil {
-				// [FIX 4] ensure the fingerprinted transport inherits the
-				// configured upstream proxy dialer so `config proxy` and
-				// `config fingerprint` can both be active at once.
-				if tr, ok := rt.(*http.Transport); ok && tr.Dial == nil && p.Proxy.Tr.Dial != nil {
-					tr.Dial = p.Proxy.Tr.Dial
-				}
 				ctx.RoundTripper = goproxy.RoundTripperFunc(func(r *http.Request, c *goproxy.ProxyCtx) (*http.Response, error) {
 					return rt.RoundTrip(r)
 				})
@@ -1908,9 +1901,15 @@ func (p *HttpProxy) injectOgHeaders(l *Lure, body []byte) []byte {
 	return body
 }
 
-// [FIX 5] pruneSessions periodically evicts stale sessions and IP entries so
-// the maps don't grow unbounded during a long campaign.
-func (p *HttpProxy) pruneSessions() {
+// [FIX 5] pruneIPs periodically evicts stale IP whitelist entries.
+//
+// Session map pruning is intentionally NOT done here: the upstream sessions
+// map is not synchronized across handlers, and adding a concurrent deleter
+// would produce fatal "concurrent map read and map write". Sessions therefore
+// live until process restart; the captured data is persisted to the DB
+// regardless, so the only cost is ~1 KB RAM per captured session over the
+// process lifetime.
+func (p *HttpProxy) pruneIPs() {
 	ticker := time.NewTicker(pruneInterval)
 	defer ticker.Stop()
 	for {
@@ -1918,22 +1917,7 @@ func (p *HttpProxy) pruneSessions() {
 		case <-p.stopCh:
 			return
 		case <-ticker.C:
-			cutoff := time.Now().Add(-sessionMaxAge).Unix()
 			ipCutoff := time.Now().Add(-ipMaxAge).Unix()
-
-			p.session_mtx.Lock()
-			for sid, s := range p.sessions {
-				if s == nil {
-					delete(p.sessions, sid)
-					delete(p.sids, sid)
-					continue
-				}
-				if s.IsDone && s.CreatedAt.Unix() < cutoff {
-					delete(p.sessions, sid)
-					delete(p.sids, sid)
-				}
-			}
-			p.session_mtx.Unlock()
 
 			p.ip_mtx.Lock()
 			for k, exp := range p.ip_whitelist {
@@ -1949,8 +1933,8 @@ func (p *HttpProxy) pruneSessions() {
 
 func (p *HttpProxy) Start() error {
 	go p.httpsWorker()
-	// [FIX 5] start the pruner
-	go p.pruneSessions()
+	// [FIX 5] start the IP whitelist pruner
+	go p.pruneIPs()
 	return nil
 }
 
