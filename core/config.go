@@ -87,9 +87,10 @@ type GeneralConfig struct {
 // held are suffixed _locked and never re-acquire the mutex (sync.RWMutex is
 // not reentrant — a nested Lock inside a Locked section is a deadlock).
 //
-// Handlers in http_proxy.go read Config through the public getters, so the
-// mutex protects every concurrent read/write pair between a CLI mutation and
-// an in-flight request.
+// Handlers in http_proxy.go read Config through the public getters and the
+// snapshot helpers (GetPhishletsSnapshot / GetLuresSnapshot), so the mutex
+// protects every concurrent read/write pair between a CLI mutation and an
+// in-flight request.
 type Config struct {
 	mu              sync.RWMutex
 	general         *GeneralConfig
@@ -230,7 +231,9 @@ func NewConfig(cfg_dir string, path string) (*Config, error) {
 		c.lureIds = append(c.lureIds, GenRandomToken())
 	}
 
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 	return c, nil
 }
 
@@ -278,7 +281,9 @@ func (c *Config) getEnabledSitesLocked() []string {
 // savePhishletsLocked persists phishletConfig via viper. Caller holds Lock.
 func (c *Config) savePhishletsLocked() {
 	c.cfg.Set(CFG_PHISHLETS, c.phishletConfig)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 // verifyPhishletsLocked logs hostname collisions. Caller holds RLock or Lock.
@@ -309,8 +314,7 @@ func (c *Config) verifyPhishletsLocked() {
 // reaches back into Config (e.g. c.GetSiteDomain) while we hold Lock, that
 // nested RLock will deadlock because sync.RWMutex is not reentrant. Phishlet
 // is expected to be a passive data holder whose GetPhishHosts only reads its
-// own fields. If a future change makes GetPhishHosts call Config, inline the
-// host computation below instead.
+// own fields.
 func (c *Config) refreshActiveHostnamesLocked() {
 	c.activeHostnames = nil
 	sites := c.getEnabledSitesLocked()
@@ -417,7 +421,9 @@ func (c *Config) SetBaseDomain(domain string) {
 	c.general.Domain = domain
 	c.cfg.Set(CFG_GENERAL, c.general)
 	log.Info("server domain set to: %s", domain)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 func (c *Config) SetServerIP(ip_addr string) {
@@ -425,7 +431,9 @@ func (c *Config) SetServerIP(ip_addr string) {
 	defer c.mu.Unlock()
 	c.general.OldIpv4 = ip_addr
 	c.cfg.Set(CFG_GENERAL, c.general)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 func (c *Config) SetServerExternalIP(ip_addr string) {
@@ -434,7 +442,9 @@ func (c *Config) SetServerExternalIP(ip_addr string) {
 	c.general.ExternalIpv4 = ip_addr
 	c.cfg.Set(CFG_GENERAL, c.general)
 	log.Info("server external IP set to: %s", ip_addr)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 func (c *Config) SetServerBindIP(ip_addr string) {
@@ -444,7 +454,9 @@ func (c *Config) SetServerBindIP(ip_addr string) {
 	c.cfg.Set(CFG_GENERAL, c.general)
 	log.Info("server bind IP set to: %s", ip_addr)
 	log.Warning("you may need to restart evilginx for the changes to take effect")
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 func (c *Config) SetHttpsPort(port int) {
@@ -453,7 +465,9 @@ func (c *Config) SetHttpsPort(port int) {
 	c.general.HttpsPort = port
 	c.cfg.Set(CFG_GENERAL, c.general)
 	log.Info("https port set to: %d", port)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 func (c *Config) SetDnsPort(port int) {
@@ -462,7 +476,9 @@ func (c *Config) SetDnsPort(port int) {
 	c.general.DnsPort = port
 	c.cfg.Set(CFG_GENERAL, c.general)
 	log.Info("dns port set to: %d", port)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 func (c *Config) EnableProxy(enabled bool) {
@@ -475,7 +491,9 @@ func (c *Config) EnableProxy(enabled bool) {
 	} else {
 		log.Info("disabled proxy")
 	}
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 func (c *Config) SetProxyType(ptype string) {
@@ -489,7 +507,9 @@ func (c *Config) SetProxyType(ptype string) {
 	c.proxyConfig.Type = ptype
 	c.cfg.Set(CFG_PROXY, c.proxyConfig)
 	log.Info("proxy type set to: %s", ptype)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 func (c *Config) SetProxyAddress(address string) {
@@ -498,7 +518,9 @@ func (c *Config) SetProxyAddress(address string) {
 	c.proxyConfig.Address = address
 	c.cfg.Set(CFG_PROXY, c.proxyConfig)
 	log.Info("proxy address set to: %s", address)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 // [FIX] SetProxyPort previously wrote c.cfg.Set(CFG_PROXY, c.proxyConfig.Port) —
@@ -515,7 +537,9 @@ func (c *Config) SetProxyPort(port int) {
 	c.proxyConfig.Port = port
 	c.cfg.Set(CFG_PROXY, c.proxyConfig)
 	log.Info("proxy port set to: %d", port)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 func (c *Config) SetProxyUsername(username string) {
@@ -524,7 +548,9 @@ func (c *Config) SetProxyUsername(username string) {
 	c.proxyConfig.Username = username
 	c.cfg.Set(CFG_PROXY, c.proxyConfig)
 	log.Info("proxy username set to: %s", username)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 func (c *Config) SetProxyPassword(password string) {
@@ -534,7 +560,9 @@ func (c *Config) SetProxyPassword(password string) {
 	c.cfg.Set(CFG_PROXY, c.proxyConfig)
 	// [FIX] do not log the secret value — only its length
 	log.Info("proxy password set (len %d)", len(password))
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 func (c *Config) SetGoPhishAdminUrl(k string) {
@@ -549,7 +577,9 @@ func (c *Config) SetGoPhishAdminUrl(k string) {
 	c.gophishConfig.AdminUrl = u.String()
 	c.cfg.Set(CFG_GOPHISH, c.gophishConfig)
 	log.Info("gophish admin url set to: %s", u.String())
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 func (c *Config) SetGoPhishApiKey(k string) {
@@ -559,7 +589,9 @@ func (c *Config) SetGoPhishApiKey(k string) {
 	c.cfg.Set(CFG_GOPHISH, c.gophishConfig)
 	// [FIX] do not log the secret value — only its length
 	log.Info("gophish api key set (len %d)", len(k))
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 func (c *Config) SetGoPhishInsecureTLS(k bool) {
@@ -568,7 +600,9 @@ func (c *Config) SetGoPhishInsecureTLS(k bool) {
 	c.gophishConfig.InsecureTLS = k
 	c.cfg.Set(CFG_GOPHISH, c.gophishConfig)
 	log.Info("gophish insecure set to: %v", k)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 // [FIX] plain lookup, no auto-create, under RLock. Previously called
@@ -687,7 +721,9 @@ func (c *Config) SetBlacklistMode(mode string) {
 	if stringExists(mode, BLACKLIST_MODES) {
 		c.blacklistConfig.Mode = mode
 		c.cfg.Set(CFG_BLACKLIST, c.blacklistConfig)
-		c.cfg.WriteConfig()
+		if err := c.cfg.WriteConfig(); err != nil {
+			log.Warning("config: WriteConfig failed: %v", err)
+		}
 		log.Info("blacklist mode set to: %s", mode)
 		return
 	}
@@ -702,7 +738,9 @@ func (c *Config) SetUnauthUrl(_url string) {
 	c.general.UnauthUrl = _url
 	c.cfg.Set(CFG_GENERAL, c.general)
 	log.Info("unauthorized request redirection URL set to: %s", _url)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 func (c *Config) EnableAutocert(enabled bool) {
@@ -715,7 +753,9 @@ func (c *Config) EnableAutocert(enabled bool) {
 		log.Info("autocert is now disabled")
 	}
 	c.cfg.Set(CFG_GENERAL, c.general)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 func (c *Config) refreshActiveHostnames() {
@@ -863,7 +903,9 @@ func (c *Config) SaveSubPhishlets() {
 	c.mu.RUnlock()
 
 	c.cfg.Set(CFG_SUBPHISHLETS, subphishlets)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 func (c *Config) VerifyPhishlets() {
@@ -898,7 +940,9 @@ func (c *Config) AddLure(site string, l *Lure) {
 	c.lures = append(c.lures, l)
 	c.lureIds = append(c.lureIds, GenRandomToken())
 	c.cfg.Set(CFG_LURES, c.lures)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 func (c *Config) SetLure(index int, l *Lure) error {
@@ -909,7 +953,9 @@ func (c *Config) SetLure(index int, l *Lure) error {
 	}
 	c.lures[index] = l
 	c.cfg.Set(CFG_LURES, c.lures)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 	return nil
 }
 
@@ -923,7 +969,9 @@ func (c *Config) DeleteLure(index int) error {
 	c.lureIds = append(c.lureIds[:index], c.lureIds[index+1:]...)
 	c.refreshActiveHostnamesLocked()
 	c.cfg.Set(CFG_LURES, c.lures)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 	return nil
 }
 
@@ -946,7 +994,9 @@ func (c *Config) DeleteLures(index []int) []int {
 		c.lureIds = tlureIds
 		c.refreshActiveHostnamesLocked()
 		c.cfg.Set(CFG_LURES, c.lures)
-		c.cfg.WriteConfig()
+		if err := c.cfg.WriteConfig(); err != nil {
+			log.Warning("config: WriteConfig failed: %v", err)
+		}
 	}
 	return di
 }
@@ -958,6 +1008,16 @@ func (c *Config) GetLure(index int) (*Lure, error) {
 		return nil, fmt.Errorf("index out of bounds: %d", index)
 	}
 	return c.lures[index], nil
+}
+
+// [LOCK] GetLuresSnapshot returns a shallow copy of the lures slice so callers
+// can iterate without racing AddLure / DeleteLure / SetLure.
+func (c *Config) GetLuresSnapshot() []*Lure {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]*Lure, len(c.lures))
+	copy(out, c.lures)
+	return out
 }
 
 func (c *Config) GetLureByPath(site string, host string, path string) (*Lure, error) {
@@ -994,15 +1054,10 @@ func (c *Config) GetPhishletNames() []string {
 	return out
 }
 
-// GetPhishletsSnapshot returns a shallow copy of the phishlets map. Handlers
-// that need to iterate every phishlet (getPhishletByPhishHost, handleSession,
-// etc.) should use this instead of ranging c.phishlets directly, so they
-// don't race a concurrent AddPhishlet/DeleteSubPhishlet.
-//
-// [LOCK] follow-up: http_proxy.go currently does `for site, pl := range
-// p.cfg.phishlets` — that direct field access bypasses the mutex. Swap those
-// loops to `for site, pl := range p.cfg.GetPhishletsSnapshot()` to close the
-// remaining race.
+// [LOCK] GetPhishletsSnapshot returns a shallow copy of the phishlets map.
+// Handlers that need to iterate every phishlet (getPhishletByPhishHost,
+// handleSession, etc.) use this instead of ranging c.phishlets directly, so
+// they don't race a concurrent AddPhishlet/DeleteSubPhishlet.
 func (c *Config) GetPhishletsSnapshot() map[string]*Phishlet {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1037,6 +1092,15 @@ func (c *Config) GetSiteUnauthUrl(site string) (string, bool) {
 		return o.UnauthUrl, true
 	}
 	return "", false
+}
+
+// [LOCK] GetGeneralUnauthUrl returns the global unauth_url (the fallback used
+// when a phishlet has no per-site unauth_url configured). Replaces the direct
+// p.cfg.general.UnauthUrl field reads in http_proxy.go / tier2.go.
+func (c *Config) GetGeneralUnauthUrl() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.general.UnauthUrl
 }
 
 func (c *Config) GetBaseDomain() string {
@@ -1126,7 +1190,9 @@ func (c *Config) SetFingerprint(fp string) bool {
 	c.general.Fingerprint = fp
 	c.cfg.Set(CFG_GENERAL, c.general)
 	log.Info("tls fingerprint impersonation set to: %s", fp)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 	return true
 }
 
@@ -1144,7 +1210,9 @@ func (c *Config) SetRewriteUrls(v bool) {
 	c.general.RewriteUrls = v
 	c.cfg.Set(CFG_GENERAL, c.general)
 	log.Info("url rewriting set to: %v", v)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 func (c *Config) GetBotguard() bool {
@@ -1159,7 +1227,9 @@ func (c *Config) SetBotguard(v bool) {
 	c.general.Botguard = v
 	c.cfg.Set(CFG_GENERAL, c.general)
 	log.Info("botguard set to: %v", v)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
 
 func (c *Config) GetObfuscationJS() string {
@@ -1181,7 +1251,9 @@ func (c *Config) SetObfuscationJS(level string) bool {
 	c.general.ObfuscateJS = level
 	c.cfg.Set(CFG_GENERAL, c.general)
 	log.Info("javascript obfuscation set to: %s", level)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 	return true
 }
 
@@ -1197,5 +1269,7 @@ func (c *Config) SetObfuscationHTML(v bool) {
 	c.general.ObfuscateHTML = v
 	c.cfg.Set(CFG_GENERAL, c.general)
 	log.Info("html obfuscation set to: %v", v)
-	c.cfg.WriteConfig()
+	if err := c.cfg.WriteConfig(); err != nil {
+		log.Warning("config: WriteConfig failed: %v", err)
+	}
 }
