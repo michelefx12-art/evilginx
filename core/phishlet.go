@@ -923,13 +923,22 @@ func (p *Phishlet) addSubFilter(hostname string, subdomain string, domain string
 	p.subfilters[hostname] = append(p.subfilters[hostname], SubFilter{subdomain: subdomain, domain: domain, mime: mime, regexp: regexp, replace: replace, redirect_only: redirect_only, with_params: with_params})
 }
 
+// [FIX] addCookieAuthTokens previously split on ":" only, falling back to ","
+// only when the ":" split produced a single element. That meant a mixed key
+// like "ESTSAUTH,opt:always" was split as ["ESTSAUTH,opt", "always"] — the
+// name became "ESTSAUTH,opt" and the "opt" modifier was buried inside it,
+// never processed. The cookie was then treated as required (optional:false)
+// even though the author intended it to be optional.
+//
+// strings.FieldsFunc splits on any of the given separator runes, so both
+// "ESTSAUTH:opt:always" and "ESTSAUTH,opt,always" and "ESTSAUTH,opt:always"
+// produce the same token list.
 func (p *Phishlet) addCookieAuthTokens(hostname string, tokens []string) error {
 	p.cookieAuthTokens[hostname] = []*CookieAuthToken{}
 	for _, tk := range tokens {
-		st := strings.Split(tk, ":")
-		if len(st) == 1 {
-			st = strings.Split(tk, ",")
-		}
+		st := strings.FieldsFunc(tk, func(r rune) bool {
+			return r == ':' || r == ','
+		})
 		if len(st) > 0 {
 			name := st[0]
 			at := &CookieAuthToken{
@@ -1073,19 +1082,35 @@ func (p *Phishlet) MimeExists(mime string) bool {
 	return false
 }
 
+// [FIX] isVersionHigherEqual previously compared only major and minor — the
+// build number was parsed and stored but never used. That meant:
+//
+//	isVersionHigherEqual(&{3,3,0}, "3.3.1")
+//	  → major equal (3==3), minor equal-or-higher (3>=3) → returns true
+//
+// which is wrong — 3.3.0 is lower than 3.3.1. Any min_ver check where the
+// running binary's major.minor matched the required major.minor but the
+// build differed would pass incorrectly.
+//
+// The fix compares build when major and minor are equal:
+//   - pv.major > cv.major → true
+//   - pv.major < cv.major → false
+//   - pv.minor > cv.minor → true
+//   - pv.minor < cv.minor → false
+//   - pv.build >= cv.build → true/false
 func (p *Phishlet) isVersionHigherEqual(pv *PhishletVersion, cver string) bool {
 	cv, err := p.parseVersion(cver)
 	if err != nil {
 		return false
 	}
 
-	if pv.major > cv.major {
-		return true
+	if pv.major != cv.major {
+		return pv.major > cv.major
 	}
-	if pv.major == cv.major && pv.minor >= cv.minor {
-		return true
+	if pv.minor != cv.minor {
+		return pv.minor > cv.minor
 	}
-	return false
+	return pv.build >= cv.build
 }
 
 func (p *Phishlet) parseVersion(ver string) (PhishletVersion, error) {
