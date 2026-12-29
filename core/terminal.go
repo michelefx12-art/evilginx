@@ -179,6 +179,22 @@ func (t *Terminal) DoWork() {
 	}
 }
 
+// parseBoolArg accepts the common boolean spellings and reports an error for
+// anything else. [FIX 2] previously the code used `args[1] == "true"`, which
+// silently mapped every other string (including "yes", "1", "TRUE") to false —
+// a user typing `config botguard yes` intending to enable it got it disabled
+// with no error.
+func parseBoolArg(arg string) (bool, error) {
+	switch strings.ToLower(arg) {
+	case "true", "on", "yes", "1":
+		return true, nil
+	case "false", "off", "no", "0":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid boolean value %q — supported: true, false", arg)
+	}
+}
+
 func (t *Terminal) handleConfig(args []string) error {
 	pn := len(args)
 	if pn == 0 {
@@ -229,6 +245,8 @@ func (t *Terminal) handleConfig(args []string) error {
 				t.cfg.EnableAutocert(false)
 				t.manageCertificates(true)
 				return nil
+			default:
+				return fmt.Errorf("autocert: invalid value %q — supported: on, off", args[1])
 			}
 		case "fingerprint":
 			if t.cfg.SetFingerprint(args[1]) {
@@ -237,10 +255,21 @@ func (t *Terminal) handleConfig(args []string) error {
 			}
 			return fmt.Errorf("invalid fingerprint type: %s", args[1])
 		case "rewrite_urls":
-			t.cfg.SetRewriteUrls(args[1] == "true")
+			// [FIX 2] previously `args[1] == "true"` — any other string
+			// silently became false ("yes", "1", "TRUE" all disabled it).
+			v, err := parseBoolArg(args[1])
+			if err != nil {
+				return fmt.Errorf("rewrite_urls: %v", err)
+			}
+			t.cfg.SetRewriteUrls(v)
 			return nil
 		case "botguard":
-			t.cfg.SetBotguard(args[1] == "true")
+			// [FIX 2] same pattern as rewrite_urls.
+			v, err := parseBoolArg(args[1])
+			if err != nil {
+				return fmt.Errorf("botguard: %v", err)
+			}
+			t.cfg.SetBotguard(v)
 			return nil
 		case "gophish":
 			switch args[1] {
@@ -269,11 +298,28 @@ func (t *Terminal) handleConfig(args []string) error {
 		case "obfuscation":
 			switch args[1] {
 			case "javascript":
+				// [FIX 1] validate the level against OBFUSCATION_LEVELS.
+				// Without this, `config obfuscation javascript hihg` writes
+				// the typo to config.json and obfuscateJS hits its default
+				// branch — every response ships un-obfuscated JS with no
+				// warning.
+				if !stringExists(args[2], OBFUSCATION_LEVELS) {
+					return fmt.Errorf("obfuscation javascript: invalid level %q — supported: %s", args[2], formatObfuscationLevels())
+				}
 				t.cfg.SetObfuscationJS(args[2])
 				return nil
 			case "html":
-				t.cfg.SetObfuscationHTML(args[2] == "true")
+				// [FIX 2] same boolean parsing as rewrite_urls/botguard.
+				v, err := parseBoolArg(args[2])
+				if err != nil {
+					return fmt.Errorf("obfuscation html: %v", err)
+				}
+				t.cfg.SetObfuscationHTML(v)
 				return nil
+			default:
+				// [FIX 3] explicit error for unknown target (e.g. `js` instead
+				// of `javascript`) instead of generic "invalid syntax".
+				return fmt.Errorf("obfuscation: unknown target %q — supported: javascript, html", args[1])
 			}
 		case "gophish":
 			switch args[1] {
@@ -284,14 +330,12 @@ func (t *Terminal) handleConfig(args []string) error {
 				t.cfg.SetGoPhishApiKey(args[2])
 				return nil
 			case "insecure":
-				switch args[2] {
-				case "true":
-					t.cfg.SetGoPhishInsecureTLS(true)
-					return nil
-				case "false":
-					t.cfg.SetGoPhishInsecureTLS(false)
-					return nil
+				v, err := parseBoolArg(args[2])
+				if err != nil {
+					return fmt.Errorf("gophish insecure: %v", err)
 				}
+				t.cfg.SetGoPhishInsecureTLS(v)
+				return nil
 			}
 		}
 	}
@@ -489,8 +533,6 @@ func (t *Terminal) handleSessions(args []string) error {
 
 				if len(s.CookieTokens) > 0 || len(s.BodyTokens) > 0 || len(s.HttpTokens) > 0 {
 					if len(s.BodyTokens) > 0 || len(s.HttpTokens) > 0 {
-						//var str_tokens string
-
 						tkeys := []string{}
 						tvals := []string{}
 
@@ -729,7 +771,6 @@ func (t *Terminal) handleLures(args []string) error {
 	yellow := color.New(color.FgYellow)
 	higreen := color.New(color.FgHiGreen)
 	green := color.New(color.FgGreen)
-	//hiwhite := color.New(color.FgHiWhite)
 	hcyan := color.New(color.FgHiCyan)
 	cyan := color.New(color.FgCyan)
 	dgray := color.New(color.FgHiBlack)
@@ -905,6 +946,7 @@ func (t *Terminal) handleLures(args []string) error {
 				}
 				return nil
 			}
+			return fmt.Errorf("pause: incorrect number of arguments")
 		case "unpause":
 			if pn == 2 {
 				l_id, err := strconv.Atoi(strings.TrimSpace(args[1]))
@@ -925,6 +967,7 @@ func (t *Terminal) handleLures(args []string) error {
 				}
 				return nil
 			}
+			return fmt.Errorf("unpause: incorrect number of arguments")
 		case "edit":
 			if pn == 4 {
 				l_id, err := strconv.Atoi(strings.TrimSpace(args[1]))
@@ -1156,6 +1199,14 @@ func (t *Terminal) handleLures(args []string) error {
 	return fmt.Errorf("invalid syntax: %s", args)
 }
 
+// [FIX 4] monitorLurePause previously used `for n, l := range t.cfg.lures` —
+// `l` is a copy of the Lure struct, so `l.PausedUntil = 0` mutated the copy
+// and never cleared the entry in the slice. A lure paused with
+// `lures pause 0 1h` stayed marked "paused" in the `lures` table forever
+// (even though the actual pause-expired check in http_proxy.go returns false
+// once the timestamp passes, so traffic wasn't blocked — the status display
+// was just stale until restart). Iterating with a pointer to the slice entry
+// makes the clear take effect.
 func (t *Terminal) monitorLurePause() {
 	var pausedLures map[string]int64
 	pausedLures = make(map[string]int64)
@@ -1163,7 +1214,8 @@ func (t *Terminal) monitorLurePause() {
 	for {
 		t_cur := time.Now()
 
-		for n, l := range t.cfg.lures {
+		for n := range t.cfg.lures {
+			l := &t.cfg.lures[n]
 			if l.PausedUntil > 0 {
 				l_id := t.cfg.lureIds[n]
 				t_pause := time.Unix(l.PausedUntil, 0)
@@ -1322,9 +1374,6 @@ func (t *Terminal) cookieTokensToJSON(tokens map[string]map[string]*database.Coo
 			}
 			if domain[:1] == "." {
 				c.HostOnly = false
-				// c.Domain = domain[1:] - bug support no longer needed
-				// NOTE: EditThisCookie was phased out in Chrome as it did not upgrade to manifest v3. The extension had a bug that I had to support to make the exported cookies work for !hostonly cookies.
-				// Use StorageAce extension from now on: https://chromewebstore.google.com/detail/storageace/cpbgcbmddckpmhfbdckeolkkhkjjmplo
 			} else {
 				c.HostOnly = true
 			}
@@ -1361,9 +1410,6 @@ func (t *Terminal) manageCertificates(verbose bool) {
 	if !t.p.developer {
 		if t.cfg.IsAutocertEnabled() {
 			hosts := t.p.cfg.GetActiveHostnames("")
-			//wc_host := t.p.cfg.GetWildcardHostname()
-			//hosts := []string{wc_host}
-			//hosts = append(hosts, t.p.cfg.GetActiveHostnames("")...)
 			if verbose {
 				log.Info("obtaining and setting up %d TLS certificates - please wait up to 60 seconds...", len(hosts))
 			}
@@ -1469,7 +1515,6 @@ func (t *Terminal) sprintLures() string {
 	cyan := color.New(color.FgCyan)
 	hcyan := color.New(color.FgHiCyan)
 	white := color.New(color.FgHiWhite)
-	//n := 0
 	cols := []string{"id", "phishlet", "hostname", "path", "redirector", "redirect_url", "paused", "og"}
 	var rows [][]string
 	for n, l := range t.cfg.lures {
@@ -1664,35 +1709,6 @@ func (t *Terminal) importParamsFromFile(base_url string, path string) ([]string,
 				ret_params = append(ret_params, map_params)
 			}
 		}
-
-		/*
-			r := json.NewDecoder(bufio.NewReader(f))
-
-			t, err := r.Token()
-			if err != nil {
-				return ret, ret_params, err
-			}
-			if s, ok := t.(string); ok && s == "[" {
-				for r.More() {
-					t, err := r.Token()
-					if err != nil {
-						return ret, ret_params, err
-					}
-
-					if s, ok := t.(string); ok && s == "{" {
-						for r.More() {
-							t, err := r.Token()
-							if err != nil {
-								return ret, ret_params, err
-							}
-
-
-						}
-					}
-				}
-			} else {
-				return ret, ret_params, fmt.Errorf("array of parameters not found")
-			}*/
 	}
 	return ret, ret_params, nil
 }
