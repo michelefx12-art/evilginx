@@ -255,6 +255,8 @@ func (p *Phishlet) Clear() {
 	p.Name = ""
 	p.ParentName = ""
 	p.Author = ""
+	p.Version = PhishletVersion{}
+	p.RedirectUrl = ""
 	p.proxyHosts = []ProxyHost{}
 	p.domains = []string{}
 	p.subfilters = make(map[string][]SubFilter)
@@ -268,6 +270,10 @@ func (p *Phishlet) Clear() {
 	p.password.search = nil
 	p.custom = []PostField{}
 	p.forcePost = []ForcePost{}
+	p.login = LoginUrl{}
+	p.js_inject = []JsInject{}
+	p.intercept = []Intercept{}
+	p.landing_path = []string{}
 	p.customParams = make(map[string]string)
 	p.isTemplate = false
 	p.customUa = ""
@@ -774,47 +780,55 @@ func (p *Phishlet) LoadFromFile(site string, path string, customParams *map[stri
 	return nil
 }
 
-func (p *Phishlet) GetPhishHosts(use_wildcards bool) []string {
+// GetPhishHosts builds the list of phishing hostnames for this phishlet.
+//
+// phishDomain is supplied by the caller (obtained via Config.GetSiteDomain).
+// It is deliberately NOT read back from p.cfg here: callers such as
+// Config.refreshActiveHostnamesLocked already hold Config.mu.Lock(), and a
+// re-entrant RLock on the same sync.RWMutex from the same goroutine
+// deadlocks permanently. Passing the value in removes that hazard.
+func (p *Phishlet) GetPhishHosts(phishDomain string, use_wildcards bool) []string {
 	var ret []string
-	phishDomain, ok := p.cfg.GetSiteDomain(p.Name)
-	if ok {
-		if !use_wildcards {
-			for _, h := range p.proxyHosts {
-				ret = append(ret, combineHost(h.phish_subdomain, phishDomain))
-			}
-		} else {
-			ret = []string{"*." + phishDomain}
+	if phishDomain == "" {
+		return ret
+	}
+	if !use_wildcards {
+		for _, h := range p.proxyHosts {
+			ret = append(ret, combineHost(h.phish_subdomain, phishDomain))
 		}
+	} else {
+		ret = []string{"*." + phishDomain}
 	}
 	return ret
 }
 
-func (p *Phishlet) GetLureUrl(path string) (string, error) {
-	var ret string
-	host := p.cfg.GetBaseDomain()
+// GetLureUrl builds the lure URL for `path`.
+//
+// baseDomain and phishDomain are supplied by the caller for the same
+// reentrancy reason as GetPhishHosts.
+func (p *Phishlet) GetLureUrl(baseDomain string, phishDomain string, path string) (string, error) {
+	host := baseDomain
 	for _, h := range p.proxyHosts {
 		if h.is_landing {
-			phishDomain, ok := p.cfg.GetSiteDomain(p.Name)
-			if ok {
+			if phishDomain != "" {
 				host = combineHost(h.phish_subdomain, phishDomain)
 			}
 		}
 	}
-	ret = "https://" + host + path
-	return ret, nil
+	return "https://" + host + path, nil
 }
 
 func (p *Phishlet) GetLoginUrl() string {
 	return "https://" + p.login.domain + p.login.path
 }
 
-func (p *Phishlet) GetLandingPhishHost() string {
+// GetLandingPhishHost returns the landing phishing hostname, using
+// phishDomain supplied by the caller (see GetPhishHosts for why it is not
+// read from p.cfg here).
+func (p *Phishlet) GetLandingPhishHost(phishDomain string) string {
 	for _, ph := range p.proxyHosts {
-		if ph.is_landing {
-			phishDomain, ok := p.cfg.GetSiteDomain(p.Name)
-			if ok {
-				return combineHost(ph.phish_subdomain, phishDomain)
-			}
+		if ph.is_landing && phishDomain != "" {
+			return combineHost(ph.phish_subdomain, phishDomain)
 		}
 	}
 	return ""
@@ -923,16 +937,6 @@ func (p *Phishlet) addSubFilter(hostname string, subdomain string, domain string
 	p.subfilters[hostname] = append(p.subfilters[hostname], SubFilter{subdomain: subdomain, domain: domain, mime: mime, regexp: regexp, replace: replace, redirect_only: redirect_only, with_params: with_params})
 }
 
-// [FIX] addCookieAuthTokens previously split on ":" only, falling back to ","
-// only when the ":" split produced a single element. That meant a mixed key
-// like "ESTSAUTH,opt:always" was split as ["ESTSAUTH,opt", "always"] — the
-// name became "ESTSAUTH,opt" and the "opt" modifier was buried inside it,
-// never processed. The cookie was then treated as required (optional:false)
-// even though the author intended it to be optional.
-//
-// strings.FieldsFunc splits on any of the given separator runes, so both
-// "ESTSAUTH:opt:always" and "ESTSAUTH,opt,always" and "ESTSAUTH,opt:always"
-// produce the same token list.
 func (p *Phishlet) addCookieAuthTokens(hostname string, tokens []string) error {
 	p.cookieAuthTokens[hostname] = []*CookieAuthToken{}
 	for _, tk := range tokens {
@@ -1078,26 +1082,23 @@ func (p *Phishlet) isTokenHttpOnly(domain string, token string) bool {
 	return false
 }
 
+// MimeExists reports whether any sub_filter in this phishlet handles the
+// given MIME type. Previously stubbed to `return false`, which made every
+// call site a silent no-op; restored to the upstream scan.
 func (p *Phishlet) MimeExists(mime string) bool {
+	mime = strings.ToLower(mime)
+	for _, sfs := range p.subfilters {
+		for _, sf := range sfs {
+			if stringExists(mime, sf.mime) {
+				return true
+			}
+		}
+	}
 	return false
 }
 
-// [FIX] isVersionHigherEqual previously compared only major and minor — the
-// build number was parsed and stored but never used. That meant:
-//
-//	isVersionHigherEqual(&{3,3,0}, "3.3.1")
-//	  → major equal (3==3), minor equal-or-higher (3>=3) → returns true
-//
-// which is wrong — 3.3.0 is lower than 3.3.1. Any min_ver check where the
-// running binary's major.minor matched the required major.minor but the
-// build differed would pass incorrectly.
-//
-// The fix compares build when major and minor are equal:
-//   - pv.major > cv.major → true
-//   - pv.major < cv.major → false
-//   - pv.minor > cv.minor → true
-//   - pv.minor < cv.minor → false
-//   - pv.build >= cv.build → true/false
+// isVersionHigherEqual compares major → minor → build. Previously compared
+// only major and minor, so 3.3.0 >= 3.3.1 returned true incorrectly.
 func (p *Phishlet) isVersionHigherEqual(pv *PhishletVersion, cver string) bool {
 	cv, err := p.parseVersion(cver)
 	if err != nil {
@@ -1138,8 +1139,22 @@ func (p *Phishlet) parseVersion(ver string) (PhishletVersion, error) {
 func (p *Phishlet) paramVal(s string) string {
 	var ret string = s
 	if !p.isTemplate {
-		for k, v := range p.customParams {
-			ret = strings.ReplaceAll(ret, "{"+k+"}", v)
+		// Iterate to a fixed point so chained references ({a} that expands
+		// to {b} which expands to a literal) resolve deterministically
+		// regardless of Go's randomised map iteration order. Capped at 5
+		// passes to stop runaway recursion on cyclic references.
+		for pass := 0; pass < 5; pass++ {
+			changed := false
+			for k, v := range p.customParams {
+				needle := "{" + k + "}"
+				if strings.Contains(ret, needle) {
+					ret = strings.ReplaceAll(ret, needle, v)
+					changed = true
+				}
+			}
+			if !changed {
+				break
+			}
 		}
 	}
 	return ret
