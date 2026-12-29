@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -41,6 +42,17 @@ const (
 	decoyCacheMax  = 64
 	botVelocityWin = 60 // seconds
 	botVelocityMax = 15 // distinct paths per window
+
+	// [FIX 2] hard cap on the outer bg_ip_paths map (per-IP entries).
+	// Even with delete-on-empty, a distributed burst hitting many IPs at
+	// least once retains one outer entry per IP; this cap triggers an
+	// oldest-evict sweep once the map passes it.
+	bgOuterMax = 5000
+
+	// [FIX 5] proactive prune probability — 1-in-N inserts also run the
+	// full TTL sweep so rw_tokens / dc_cache don't accumulate expired
+	// entries forever under the cap.
+	pruneOneIn = 64
 )
 
 // Hoisted regexps - previously compiled on every request.
@@ -49,6 +61,10 @@ var (
 	jsBlockComment = regexp.MustCompile(`/\*[\s\S]*?\*/`)
 	htmlCommentRe  = regexp.MustCompile(`<!--[\s\S]*?-->`)
 	htmlTagSpaceRe = regexp.MustCompile(`>\s+<`)
+	// [FIX 4] script/style blocks are preserved verbatim by obfuscateHTML
+	// so whitespace collapsing can't corrupt inline JS/JSON strings that
+	// happen to contain ">   <".
+	scriptStyleRe = regexp.MustCompile(`(?is)<(script|style)[^>]*>.*?</\1>`)
 )
 
 type rwTokenEntry struct {
@@ -81,7 +97,9 @@ func (p *HttpProxy) storeRewriteToken(path, query string) string {
 		p.rw_tokens = make(map[string]rwTokenEntry)
 	}
 	p.rw_tokens[token] = rwTokenEntry{full: full, ts: now}
-	if len(p.rw_tokens) > rwTokenMax {
+	// [FIX 5] prune on overflow OR 1-in-N inserts. Previously only on
+	// overflow — stale entries below rwTokenMax lingered indefinitely.
+	if len(p.rw_tokens) > rwTokenMax || rand.Intn(pruneOneIn) == 0 {
 		for k, e := range p.rw_tokens {
 			if now-e.ts > rwTokenTTL {
 				delete(p.rw_tokens, k)
@@ -238,6 +256,35 @@ func (p *HttpProxy) botguardIPVelocity(ip, path string) bool {
 			delete(paths, k)
 		}
 	}
+
+	// [FIX 2] if the inner map drained to empty after pruning, delete the
+	// outer entry so a rotating-IP botnet can't grow p.bg_ip_paths forever.
+	// (The original code pruned the inner map but never removed the outer
+	// key, so one entry per unique IP accumulated indefinitely.)
+	if len(paths) == 0 {
+		delete(p.bg_ip_paths, ip)
+		return false
+	}
+
+	// [FIX 2] hard cap on the outer map — even with delete-on-empty, a
+	// distributed burst touching many IPs at least once retains one outer
+	// entry per IP. When the outer map passes bgOuterMax, sweep for IPs
+	// whose most recent activity is stale and evict them.
+	if len(p.bg_ip_paths) > bgOuterMax {
+		for k, pp := range p.bg_ip_paths {
+			anyRecent := false
+			for _, t := range pp {
+				if now-t <= botVelocityWin {
+					anyRecent = true
+					break
+				}
+			}
+			if !anyRecent {
+				delete(p.bg_ip_paths, k)
+			}
+		}
+	}
+
 	if len(paths) > botVelocityMax {
 		log.Debug("botguard: IP velocity exceeded (%d distinct paths) for %s", len(paths), ip)
 		return true
@@ -270,11 +317,22 @@ func (p *HttpProxy) serveDecoy(req *http.Request) (*http.Request, *http.Response
 	}
 	p.dc_mtx.Unlock()
 
-	// route through the fingerprinted transport when active; otherwise use the
-	// shared default transport so connections pool instead of per-request dials
-	var tr http.RoundTripper = http.DefaultTransport
+	// [FIX 3] when fingerprint is off, the original code fell back to
+	// http.DefaultTransport — a direct connection that ignores `config proxy`.
+	// The decoy fetch would leave from the VPS IP instead of through the
+	// proxy. Build a proxy-dialer-aware transport in that case so the whole
+	// traffic path stays consistent.
+	var tr http.RoundTripper
 	if rt, err := p.getFingerprintRT(); err == nil && rt != nil {
 		tr = rt
+	} else {
+		base := &http.Transport{
+			Dial: (&net.Dialer{Timeout: 15 * time.Second}).Dial,
+		}
+		if p.Proxy != nil && p.Proxy.Tr != nil && p.Proxy.Tr.Dial != nil {
+			base.Dial = p.Proxy.Tr.Dial
+		}
+		tr = base
 	}
 	client := &http.Client{Transport: tr, Timeout: 15 * time.Second}
 	upstream, err := client.Get(decoyURL)
@@ -297,7 +355,9 @@ func (p *HttpProxy) serveDecoy(req *http.Request) (*http.Request, *http.Response
 	if p.dc_cache == nil {
 		p.dc_cache = make(map[string]decoyCacheEntry)
 	}
-	if len(p.dc_cache) > decoyCacheMax {
+	// [FIX 5] prune on overflow OR 1-in-N inserts — stale entries below the
+	// cap lingered indefinitely in the original code.
+	if len(p.dc_cache) > decoyCacheMax || rand.Intn(pruneOneIn) == 0 {
 		for k, e := range p.dc_cache {
 			if now-e.ts > decoyCacheTTL {
 				delete(p.dc_cache, k)
@@ -339,6 +399,25 @@ func stripJSComments(s string) string {
 	return strings.TrimSpace(s)
 }
 
+// obfuscateJSChunked encodes the script as base64, splits it into chunks,
+// permutes the chunks, and emits JS that reassembles the base64 in the
+// ORIGINAL order and evals atob(...) of the result.
+//
+// [FIX 1] The previous version built arrParts[i] = chunks[perm[i]] and
+// ordParts[i] = perm[i], which made the JS read _a[_o[i]] = chunks[perm[perm[i]]].
+// That equals chunks[i] only when perm is an involution (perm² = id). For an
+// n-chunk script the fraction of involutions is tiny:
+//
+//	n=3   → 4/6      works   (33% fail)
+//	n=6   → 76/720   works   (89.5% fail)
+//	n=10  → 9496/3.6M works  (99.74% fail)
+//
+// A ~60-char script base64-encoded is ~80 chars → 14 chunks → effectively
+// always broken. eval(atob(_s)) then runs scrambled base64: atob fails or
+// eval throws SyntaxError and the entire client-side hardening is dead.
+//
+// The fix: ordParts must be the INVERSE permutation so
+// _a[invPerm[i]] = chunks[i] for every i and every perm.
 func obfuscateJSChunked(script string, withDecoys bool) string {
 	// RawStdEncoding (no "=" padding). StdEncoding pads the trailing chunk
 	// with '=', and permuting chunks moves the '=' mid-string -> atob() fails
@@ -358,15 +437,24 @@ func obfuscateJSChunked(script string, withDecoys bool) string {
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 	perm := rng.Perm(n)
 
-	// arrParts[perm[i]] = chunks[i], so to read back chunks[i] we need
-	// _a[perm[i]] -> _o[i] = perm[i]. Building the inverse (the previous code)
-	// reorders the chunks and eval(atob(_s)) executes garbage JS.
-	var arrParts, ordParts []string
+	// arrParts[i] = chunks[perm[i]]  → chunk originally at index perm[i]
+	//                                       is stored at position i in _a
+	var arrParts []string
 	for _, idx := range perm {
 		arrParts = append(arrParts, "'"+chunks[idx]+"'")
 	}
+
+	// [FIX 1] ordParts must be the INVERSE permutation:
+	//   invPerm[j] = i  where  perm[i] == j
+	// Then _a[invPerm[i]] = chunks[perm[invPerm[i]]] = chunks[i] → _s is
+	// chunks[0]+chunks[1]+...+chunks[n-1] for every perm.
+	invPerm := make([]int, n)
+	for i, p := range perm {
+		invPerm[p] = i
+	}
+	var ordParts []string
 	for i := 0; i < n; i++ {
-		ordParts = append(ordParts, strconv.Itoa(perm[i]))
+		ordParts = append(ordParts, strconv.Itoa(invPerm[i]))
 	}
 
 	js := "var _a=[" + strings.Join(arrParts, ",") + "];" +
@@ -397,11 +485,32 @@ func obfuscateJS(script, level string) string {
 }
 
 // obfuscateHTML strips HTML comments and collapses inter-tag whitespace.
+//
+// [FIX 4] <script> and <style> blocks are preserved verbatim. The
+// `>\s+<` regex matches a pattern that can legitimately appear inside an
+// inline JS string literal — e.g. `const h = '<div>   <span>'` — and
+// collapsing it produces invalid JS. Previously the regex ran over the
+// whole HTML including script interiors.
 func obfuscateHTML(body []byte) []byte {
 	s := string(body)
-	s = htmlCommentRe.ReplaceAllString(s, "")
-	s = htmlTagSpaceRe.ReplaceAllString(s, "><")
-	return []byte(s)
+	out := strings.Builder{}
+	idx := 0
+	for _, m := range scriptStyleRe.FindAllStringIndex(s, -1) {
+		// obfuscate the segment before this script/style block
+		seg := s[idx:m[0]]
+		seg = htmlCommentRe.ReplaceAllString(seg, "")
+		seg = htmlTagSpaceRe.ReplaceAllString(seg, "><")
+		out.WriteString(seg)
+		// copy the script/style block verbatim
+		out.WriteString(s[m[0]:m[1]])
+		idx = m[1]
+	}
+	// tail segment (or the whole body when no script/style blocks exist)
+	seg := s[idx:]
+	seg = htmlCommentRe.ReplaceAllString(seg, "")
+	seg = htmlTagSpaceRe.ReplaceAllString(seg, "><")
+	out.WriteString(seg)
+	return []byte(out.String())
 }
 
 // formatObfuscationLevels is a small helper for help output / error messages.
