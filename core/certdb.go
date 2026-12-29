@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha1"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kgretzky/evilginx2/log"
@@ -28,6 +30,7 @@ type CertDb struct {
 	ns        *Nameserver
 	caCert    tls.Certificate
 	tlsCache  map[string]*tls.Certificate
+	tlsCacheMu sync.Mutex // [FIX 2] guard tlsCache against concurrent map writes
 }
 
 func NewCertDb(cache_dir string, cfg *Config, ns *Nameserver) (*CertDb, error) {
@@ -86,7 +89,21 @@ func (o *CertDb) generateCertificates() error {
 	}
 
 	if err != nil {
-		os.RemoveAll(filepath.Join(o.cache_dir, "*"))
+		// [FIX 1] os.RemoveAll(path/*) is a no-op — RemoveAll does not expand
+		// globs, so the literal filename "*" was being passed and silently
+		// doing nothing. Result: if ca.key was missing but an old ca.crt
+		// (signed by the previous key) was still on disk, the new key was
+		// written to ca.key, the OLD cert was loaded from ca.crt, and
+		// tls.X509KeyPair failed with "private key does not match public
+		// key" — NewCertDb returned an error and Evilginx refused to start
+		// until the user manually deleted ca.crt.
+		//
+		// Delete the CA artifacts explicitly. The sites/ directory is left
+		// alone — it holds managed Let's Encrypt certs and must not be wiped
+		// when regenerating the CA.
+		os.Remove(filepath.Join(o.cache_dir, "private.key"))
+		os.Remove(filepath.Join(o.cache_dir, "ca.key"))
+		os.Remove(filepath.Join(o.cache_dir, "ca.crt"))
 
 		key, err = rsa.GenerateKey(rand.Reader, 2048)
 		if err != nil {
@@ -114,7 +131,7 @@ func (o *CertDb) generateCertificates() error {
 
 	ca_cert, err := ioutil.ReadFile(filepath.Join(o.cache_dir, "ca.crt"))
 	if err != nil {
-		notBefore := time.Now()
+		notBefore := time.Now().Add(-time.Hour) // [FIX 3] 1h clock-skew tolerance
 		aYear := time.Duration(10*365*24) * time.Hour
 		notAfter := notBefore.Add(aYear)
 		serialNumberLimit := new(big.Int).Lsh(big.NewInt(1), 128)
@@ -122,6 +139,19 @@ func (o *CertDb) generateCertificates() error {
 		if err != nil {
 			return err
 		}
+
+		// [FIX 5] SubjectKeyId — SHA-1 of the CA public key per RFC 5280
+		// §4.2.1.2. Modern Chrome and Firefox use SKI/AKI to build chains
+		// unambiguously. Without SKI on this CA, chain building falls back
+		// to Subject-name matching — and since the Sectigo masquerade uses
+		// the exact name of a real public CA ("Sectigo RSA Domain Validation
+		// Secure Server CA"), a browser trust store that already contains
+		// the real Sectigo cert can pick the wrong one and reject the chain.
+		pubKeyBytes, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+		if err != nil {
+			return err
+		}
+		caSki := sha1.Sum(pubKeyBytes)
 
 		template := x509.Certificate{
 			SerialNumber: serialNumber,
@@ -138,6 +168,7 @@ func (o *CertDb) generateCertificates() error {
 			ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
 			BasicConstraintsValid: true,
 			IsCA:                  true,
+			SubjectKeyId:          caSki[:], // [FIX 5]
 		}
 
 		cert, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
@@ -267,14 +298,27 @@ func (o *CertDb) getTLSCertificate(host string, port int) (*x509.Certificate, er
 	return state.PeerCertificates[0], nil
 }
 
+// [FIX 2] getSelfSignedCertificate is called from TLSConfigFromCA, which runs
+// per-TLS-handshake in a new goroutine per connection. Browsers commonly open
+// 2-6 parallel connections to the same hostname. Without locking, two
+// goroutines would both read o.tlsCache[host] (missing), both generate an RSA
+// key, and both write o.tlsCache[host] — Go's runtime panics with "concurrent
+// map writes" and the process dies.
+//
+// Double-checked locking: fast-path read under the mutex, release, generate
+// the cert outside the lock (RSA keygen ~100ms), re-acquire and store only if
+// another goroutine didn't beat us to it.
 func (o *CertDb) getSelfSignedCertificate(host string, phish_host string, port int) (cert *tls.Certificate, err error) {
 	var x509ca *x509.Certificate
 	var template x509.Certificate
 
-	cert, ok := o.tlsCache[host]
-	if ok {
-		return cert, nil
+	// Fast path — return cached cert if present.
+	o.tlsCacheMu.Lock()
+	if c, ok := o.tlsCache[host]; ok {
+		o.tlsCacheMu.Unlock()
+		return c, nil
 	}
+	o.tlsCacheMu.Unlock()
 
 	if x509ca, err = x509.ParseCertificate(o.caCert.Certificate[0]); err != nil {
 		return
@@ -291,12 +335,13 @@ func (o *CertDb) getSelfSignedCertificate(host string, phish_host string, port i
 			SerialNumber:          serialNumber,
 			Issuer:                x509ca.Subject,
 			Subject:               pkix.Name{Organization: []string{"Sectigo Limited"}},
-			NotBefore:             time.Now(),
+			NotBefore:             time.Now().Add(-time.Hour), // [FIX 3] clock skew
 			NotAfter:              time.Now().Add(time.Hour * 24 * 180),
 			KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
 			ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 			DNSNames:              []string{host},
 			BasicConstraintsValid: true,
+			AuthorityKeyId:        x509ca.SubjectKeyId, // [FIX 5]
 		}
 		template.Subject.CommonName = host
 	} else {
@@ -321,13 +366,17 @@ func (o *CertDb) getSelfSignedCertificate(host string, phish_host string, port i
 				IPAddresses:           srvCert.IPAddresses,
 				DNSNames:              []string{phish_host},
 				BasicConstraintsValid: true,
+				AuthorityKeyId:        x509ca.SubjectKeyId, // [FIX 5]
 			}
 			template.Subject.CommonName = phish_host
 		}
 	}
 
+	// [FIX 4] 2048-bit RSA — 1024 is below modern minimums. Chrome accepts
+	// 1024 for self-signed but many analysis tools and scanners flag it as
+	// weak, and it's inconsistent with the 2048-bit CA key.
 	var pkey *rsa.PrivateKey
-	if pkey, err = rsa.GenerateKey(rand.Reader, 1024); err != nil {
+	if pkey, err = rsa.GenerateKey(rand.Reader, 2048); err != nil {
 		return
 	}
 
@@ -341,6 +390,16 @@ func (o *CertDb) getSelfSignedCertificate(host string, phish_host string, port i
 		PrivateKey:  pkey,
 	}
 
+	// Re-acquire the lock and store only if no goroutine beat us to it.
+	// If another connection hit the same host and cached first, return theirs
+	// — both are valid, but using one entry avoids duplicate certs being
+	// handed out for the same host.
+	o.tlsCacheMu.Lock()
+	if existing, ok := o.tlsCache[host]; ok {
+		o.tlsCacheMu.Unlock()
+		return existing, nil
+	}
 	o.tlsCache[host] = cert
+	o.tlsCacheMu.Unlock()
 	return cert, nil
 }
