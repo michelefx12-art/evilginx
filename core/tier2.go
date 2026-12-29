@@ -41,7 +41,7 @@ const (
 	decoyCacheTTL  = 5 * 60 // seconds
 	decoyCacheMax  = 64
 	botVelocityWin = 60 // seconds
-	botVelocityMax = 15 // distinct paths per window
+	botVelocityMax = 15 // distinct paths per window before trigger
 
 	// [FIX 2] hard cap on the outer bg_ip_paths map (per-IP entries).
 	// Even with delete-on-empty, a distributed burst hitting many IPs at
@@ -83,6 +83,18 @@ type decoyCacheEntry struct {
 // Tier 2: URL rewriting
 // =====================
 
+// storeRewriteToken stores the original URL's PATH and QUERY ONLY (never the
+// host) under a short hash token. The host is carried separately by req.Host
+// at resolution time and swapped to the original host by replaceHostWithOriginal
+// later in the request path. Callers must NOT assume the token contains the
+// host — parsing the returned value as a full URL gives u.Host == "".
+//
+// [FIX 12] earlier the comment in http_proxy.go claimed the token stored
+// host+path+query and that the resolution step pointed URL.Host at the
+// original host. That was wrong: this function has always stored path+query
+// only. The http_proxy.go side has been corrected to not assign URL.Host from
+// the parsed token (it would have cleared URL.Host to "") and instead to set
+// URL.Host together with req.Host in the replaceHostWithOriginal step.
 func (p *HttpProxy) storeRewriteToken(path, query string) string {
 	full := path
 	if query != "" {
@@ -292,12 +304,39 @@ func (p *HttpProxy) botguardIPVelocity(ip, path string) bool {
 	return false
 }
 
+// getProxyDial returns the current upstream proxy dialer, or nil when no
+// proxy is configured. Reads p.Proxy.Tr.Dial under fp_mtx so it is
+// synchronized with setProxy's write in http_proxy.go.
+//
+// [LOCK] setProxy (http_proxy.go) must also take fp_mtx when assigning
+// p.Proxy.Tr.Dial — otherwise this read and getFingerprintRT's read (which
+// already holds fp_mtx) are racing the unlocked write. The two-line change in
+// setProxy is:
+//
+//	p.fp_mtx.Lock()
+//	p.Proxy.Tr.Dial = dproxy.Dial   // or nil on disable
+//	p.fp_mtx.Unlock()
+//
+// After that, this helper and getFingerprintRT both read under fp_mtx and the
+// race is closed.
+func (p *HttpProxy) getProxyDial() func(network, addr string) (net.Conn, error) {
+	p.fp_mtx.Lock()
+	defer p.fp_mtx.Unlock()
+	if p.Proxy != nil && p.Proxy.Tr != nil {
+		return p.Proxy.Tr.Dial
+	}
+	return nil
+}
+
 // serveDecoy reverse-proxies the configured decoy site so the visitor sees a
 // legitimate-looking page on the phishing domain instead of a redirect or 403.
 // The upstream fetch is routed through the fingerprinted transport (when
 // enabled) and the response body is cached to avoid per-request fan-out.
 func (p *HttpProxy) serveDecoy(req *http.Request) (*http.Request, *http.Response) {
-	decoyURL := p.cfg.general.UnauthUrl
+	// [LOCK] use the mutex-protected getters instead of direct field reads.
+	// p.cfg.general.UnauthUrl was read without a lock (races SetUnauthUrl)
+	// and p.cfg.GetSiteUnauthUrl already does the right thing per-site.
+	decoyURL := p.cfg.GetGeneralUnauthUrl()
 	if pl := p.getPhishletByPhishHost(req.Host); pl != nil {
 		if u, ok := p.cfg.GetSiteUnauthUrl(pl.Name); ok && u != "" {
 			decoyURL = u
@@ -322,6 +361,9 @@ func (p *HttpProxy) serveDecoy(req *http.Request) (*http.Request, *http.Response
 	// The decoy fetch would leave from the VPS IP instead of through the
 	// proxy. Build a proxy-dialer-aware transport in that case so the whole
 	// traffic path stays consistent.
+	//
+	// [LOCK] read the proxy dialer via getProxyDial() so the read is
+	// synchronized with setProxy's write.
 	var tr http.RoundTripper
 	if rt, err := p.getFingerprintRT(); err == nil && rt != nil {
 		tr = rt
@@ -329,8 +371,8 @@ func (p *HttpProxy) serveDecoy(req *http.Request) (*http.Request, *http.Response
 		base := &http.Transport{
 			Dial: (&net.Dialer{Timeout: 15 * time.Second}).Dial,
 		}
-		if p.Proxy != nil && p.Proxy.Tr != nil && p.Proxy.Tr.Dial != nil {
-			base.Dial = p.Proxy.Tr.Dial
+		if pd := p.getProxyDial(); pd != nil {
+			base.Dial = pd
 		}
 		tr = base
 	}
