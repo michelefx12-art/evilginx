@@ -82,15 +82,10 @@ type GeneralConfig struct {
 	ObfuscateHTML bool   `mapstructure:"obfuscation_html" json:"obfuscation_html" yaml:"obfuscation_html"`
 }
 
-// [LOCK] Config now carries an RWMutex. Every public getter takes RLock; every
+// [LOCK] Config carries an RWMutex. Every public getter takes RLock; every
 // public setter takes Lock. Internal helpers used while the Lock is already
 // held are suffixed _locked and never re-acquire the mutex (sync.RWMutex is
-// not reentrant — a nested Lock inside a Locked section is a deadlock).
-//
-// Handlers in http_proxy.go read Config through the public getters and the
-// snapshot helpers (GetPhishletsSnapshot / GetLuresSnapshot), so the mutex
-// protects every concurrent read/write pair between a CLI mutation and an
-// in-flight request.
+// not reentrant).
 type Config struct {
 	mu              sync.RWMutex
 	general         *GeneralConfig
@@ -113,6 +108,7 @@ const (
 	CFG_GENERAL      = "general"
 	CFG_CERTIFICATES = "certificates"
 	CFG_LURES        = "lures"
+	CFG_LURE_IDS     = "lure_ids"
 	CFG_PROXY        = "proxy"
 	CFG_PHISHLETS    = "phishlets"
 	CFG_BLACKLIST    = "blacklist"
@@ -169,19 +165,14 @@ func NewConfig(cfg_dir string, path string) (*Config, error) {
 		c.cfg.Set("general.fingerprint", "chrome")
 		c.general.Fingerprint = "chrome"
 	}
-	// [FIX] validate fingerprint on load — a hand-edited config.json with an
-	// invalid value would silently fail later in getFingerprintRT. Reset to
-	// the default instead of letting the invalid value propagate.
+	// [FIX] validate fingerprint on load
 	if c.general.Fingerprint != "off" && !stringExists(c.general.Fingerprint, FINGERPRINT_TYPES) {
 		log.Warning("config: invalid fingerprint %q — resetting to 'chrome'", c.general.Fingerprint)
 		c.cfg.Set("general.fingerprint", "chrome")
 		c.general.Fingerprint = "chrome"
 	}
 
-	// [FIX] default + validate obfuscation_javascript on load — same rationale
-	// as fingerprint. obfuscateJS()'s switch has a `default: return script`
-	// branch, so an invalid level means every response ships un-obfuscated
-	// JS with no warning.
+	// [FIX] default + validate obfuscation_javascript on load
 	if c.general.ObfuscateJS == "" {
 		c.cfg.Set("general.obfuscation_javascript", "off")
 		c.general.ObfuscateJS = "off"
@@ -222,13 +213,25 @@ func NewConfig(cfg_dir string, path string) (*Config, error) {
 
 	c.lures = []*Lure{}
 	c.cfg.UnmarshalKey(CFG_LURES, &c.lures)
+	c.cfg.UnmarshalKey(CFG_LURE_IDS, &c.lureIds)
 	c.proxyConfig = &ProxyConfig{}
 	c.cfg.UnmarshalKey(CFG_PROXY, &c.proxyConfig)
 	c.cfg.UnmarshalKey(CFG_PHISHLETS, &c.phishletConfig)
 	c.cfg.UnmarshalKey(CFG_CERTIFICATES, &c.certificates)
 
-	for i := 0; i < len(c.lures); i++ {
+	// Reconcile persisted lure IDs with the lure list. Prefer persisted IDs;
+	// generate only for lures that have none. Truncate surplus so the two
+	// slices stay aligned even if config.json was hand-edited.
+	if len(c.lureIds) > len(c.lures) {
+		c.lureIds = c.lureIds[:len(c.lures)]
+	}
+	for len(c.lureIds) < len(c.lures) {
 		c.lureIds = append(c.lureIds, GenRandomToken())
+	}
+	for i := 0; i < len(c.lures); i++ {
+		if c.lureIds[i] == "" {
+			c.lureIds[i] = GenRandomToken()
+		}
 	}
 
 	if err := c.cfg.WriteConfig(); err != nil {
@@ -238,7 +241,7 @@ func NewConfig(cfg_dir string, path string) (*Config, error) {
 }
 
 // =====================
-// [LOCK] internal helpers — caller MUST hold mu (Lock or RLock per comment)
+// [LOCK] internal helpers — caller MUST hold mu
 // =====================
 
 // phishletConfigLocked auto-creates a PhishletConfig entry for `site` on miss.
@@ -258,7 +261,6 @@ func (c *Config) phishletConfigLocked(site string) *PhishletConfig {
 }
 
 // getPhishletLocked reads the phishlets map without locking.
-// Caller must hold RLock or Lock. Returned *Phishlet is immutable after load.
 func (c *Config) getPhishletLocked(site string) (*Phishlet, error) {
 	pl, ok := c.phishlets[site]
 	if !ok {
@@ -267,7 +269,7 @@ func (c *Config) getPhishletLocked(site string) (*Phishlet, error) {
 	return pl, nil
 }
 
-// getEnabledSitesLocked returns the enabled site names. Caller holds RLock or Lock.
+// getEnabledSitesLocked returns the enabled site names.
 func (c *Config) getEnabledSitesLocked() []string {
 	var sites []string
 	for k, o := range c.phishletConfig {
@@ -278,7 +280,7 @@ func (c *Config) getEnabledSitesLocked() []string {
 	return sites
 }
 
-// savePhishletsLocked persists phishletConfig via viper. Caller holds Lock.
+// savePhishletsLocked persists phishletConfig via viper.
 func (c *Config) savePhishletsLocked() {
 	c.cfg.Set(CFG_PHISHLETS, c.phishletConfig)
 	if err := c.cfg.WriteConfig(); err != nil {
@@ -286,7 +288,7 @@ func (c *Config) savePhishletsLocked() {
 	}
 }
 
-// verifyPhishletsLocked logs hostname collisions. Caller holds RLock or Lock.
+// verifyPhishletsLocked logs hostname collisions.
 func (c *Config) verifyPhishletsLocked() {
 	hosts := make(map[string]string)
 
@@ -309,12 +311,6 @@ func (c *Config) verifyPhishletsLocked() {
 }
 
 // refreshActiveHostnamesLocked rebuilds activeHostnames. Caller holds Lock.
-//
-// NOTE: pl.GetPhishHosts(false) is called here. If Phishlet.GetPhishHosts
-// reaches back into Config (e.g. c.GetSiteDomain) while we hold Lock, that
-// nested RLock will deadlock because sync.RWMutex is not reentrant. Phishlet
-// is expected to be a passive data holder whose GetPhishHosts only reads its
-// own fields.
 func (c *Config) refreshActiveHostnamesLocked() {
 	c.activeHostnames = nil
 	sites := c.getEnabledSitesLocked()
@@ -323,7 +319,11 @@ func (c *Config) refreshActiveHostnamesLocked() {
 		if err != nil {
 			continue
 		}
-		for _, host := range pl.GetPhishHosts(false) {
+		domain := ""
+		if pc, ok := c.phishletConfig[site]; ok {
+			domain = pc.Hostname
+		}
+		for _, host := range pl.GetPhishHosts(domain, false) {
 			c.activeHostnames = append(c.activeHostnames, strings.ToLower(host))
 		}
 	}
@@ -340,10 +340,6 @@ func (c *Config) refreshActiveHostnamesLocked() {
 // public API
 // =====================
 
-// PhishletConfig returns (auto-creating on miss) the PhishletConfig for `site`.
-// Takes Lock because it mutates the map on miss. Read-only callers should use
-// IsSiteEnabled / IsSiteHidden / GetSiteDomain / GetSiteUnauthUrl instead —
-// those use a plain lookup and do not auto-create.
 func (c *Config) PhishletConfig(site string) *PhishletConfig {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -400,10 +396,6 @@ func (c *Config) SetSiteUnauthUrl(site string, _url string) bool {
 			log.Error("invalid URL: %s", err)
 			return false
 		}
-		// [FIX] reject non-http(s) schemes — javascriptRedirect interpolates
-		// the value into a JS string literal, so a javascript: URL would
-		// still execute and a value containing a single quote could break
-		// out of the literal. Only http/https are legitimate here.
 		if u.Scheme != "http" && u.Scheme != "https" {
 			log.Error("invalid URL scheme '%s' (must be http or https)", u.Scheme)
 			return false
@@ -523,14 +515,6 @@ func (c *Config) SetProxyAddress(address string) {
 	}
 }
 
-// [FIX] SetProxyPort previously wrote c.cfg.Set(CFG_PROXY, c.proxyConfig.Port) —
-// the bare int, not the ProxyConfig struct. That replaced the entire "proxy"
-// object in config.json with a number (e.g. "proxy": 8080). On next restart,
-// UnmarshalKey(CFG_PROXY, &c.proxyConfig) failed on the type mismatch and the
-// whole proxy config was lost (type, address, username, password all empty).
-// The bug only survived if another proxy command (e.g. `proxy enable`) ran
-// afterward, because every other setter calls Set(CFG_PROXY, c.proxyConfig)
-// with the full struct and rewrote it. Fix: use c.proxyConfig, not .Port.
 func (c *Config) SetProxyPort(port int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -558,7 +542,6 @@ func (c *Config) SetProxyPassword(password string) {
 	defer c.mu.Unlock()
 	c.proxyConfig.Password = password
 	c.cfg.Set(CFG_PROXY, c.proxyConfig)
-	// [FIX] do not log the secret value — only its length
 	log.Info("proxy password set (len %d)", len(password))
 	if err := c.cfg.WriteConfig(); err != nil {
 		log.Warning("config: WriteConfig failed: %v", err)
@@ -587,7 +570,6 @@ func (c *Config) SetGoPhishApiKey(k string) {
 	defer c.mu.Unlock()
 	c.gophishConfig.ApiKey = k
 	c.cfg.Set(CFG_GOPHISH, c.gophishConfig)
-	// [FIX] do not log the secret value — only its length
 	log.Info("gophish api key set (len %d)", len(k))
 	if err := c.cfg.WriteConfig(); err != nil {
 		log.Warning("config: WriteConfig failed: %v", err)
@@ -605,9 +587,6 @@ func (c *Config) SetGoPhishInsecureTLS(k bool) {
 	}
 }
 
-// [FIX] plain lookup, no auto-create, under RLock. Previously called
-// PhishletConfig(l.Phishlet).Enabled which auto-created an entry on miss
-// (a map write from what is logically a read path).
 func (c *Config) IsLureHostnameValid(hostname string) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -686,10 +665,10 @@ func (c *Config) ResetAllSites() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.phishletConfig = make(map[string]*PhishletConfig)
+	c.refreshActiveHostnamesLocked()
 	c.savePhishletsLocked()
 }
 
-// [FIX] plain lookup, no auto-create, under RLock.
 func (c *Config) IsSiteEnabled(site string) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -699,7 +678,6 @@ func (c *Config) IsSiteEnabled(site string) bool {
 	return false
 }
 
-// [FIX] plain lookup, no auto-create, under RLock.
 func (c *Config) IsSiteHidden(site string) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -727,14 +705,23 @@ func (c *Config) SetBlacklistMode(mode string) {
 		log.Info("blacklist mode set to: %s", mode)
 		return
 	}
-	// [FIX] only log "set to" when the mode was accepted — previously this
-	// logged even for rejected values.
 	log.Error("invalid blacklist mode: %s (allowed: %v)", mode, BLACKLIST_MODES)
 }
 
 func (c *Config) SetUnauthUrl(_url string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if _url != "" {
+		u, err := url.ParseRequestURI(_url)
+		if err != nil {
+			log.Error("invalid URL: %s", err)
+			return
+		}
+		if u.Scheme != "http" && u.Scheme != "https" {
+			log.Error("invalid URL scheme '%s' (must be http or https)", u.Scheme)
+			return
+		}
+	}
 	c.general.UnauthUrl = _url
 	c.cfg.Set(CFG_GENERAL, c.general)
 	log.Info("unauthorized request redirection URL set to: %s", _url)
@@ -775,7 +762,11 @@ func (c *Config) GetActiveHostnames(site string) []string {
 			if err != nil {
 				continue
 			}
-			for _, host := range pl.GetPhishHosts(false) {
+			domain := ""
+			if pc, ok := c.phishletConfig[_site]; ok {
+				domain = pc.Hostname
+			}
+			for _, host := range pl.GetPhishHosts(domain, false) {
 				ret = append(ret, strings.ToLower(host))
 			}
 		}
@@ -794,7 +785,6 @@ func (c *Config) GetActiveHostnames(site string) []string {
 func (c *Config) IsActiveHostname(host string) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	// [FIX] empty input would have panicked on host[len(host)-1:]
 	if host == "" {
 		return false
 	}
@@ -813,7 +803,9 @@ func (c *Config) IsActiveHostname(host string) bool {
 func (c *Config) AddPhishlet(site string, pl *Phishlet) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.phishletNames = append(c.phishletNames, site)
+	if !stringExists(site, c.phishletNames) {
+		c.phishletNames = append(c.phishletNames, site)
+	}
 	c.phishlets[site] = pl
 	c.verifyPhishletsLocked()
 }
@@ -844,12 +836,12 @@ func (c *Config) AddSubPhishlet(site string, parent_site string, customParams ma
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// Re-check existence — another goroutine could have added it between
-	// our Unlock and Lock.
 	if _, ok := c.phishlets[site]; ok {
 		return fmt.Errorf("phishlet '%s' already exists", site)
 	}
-	c.phishletNames = append(c.phishletNames, site)
+	if !stringExists(site, c.phishletNames) {
+		c.phishletNames = append(c.phishletNames, site)
+	}
 	c.phishlets[site] = sub_pl
 	c.verifyPhishletsLocked()
 	return nil
@@ -868,8 +860,6 @@ func (c *Config) DeleteSubPhishlet(site string) error {
 	c.phishletNames = removeString(site, c.phishletNames)
 	delete(c.phishlets, site)
 	delete(c.phishletConfig, site)
-	// [FIX] refreshActiveHostnames was missing here — a deleted sub-phishlet
-	// left its hostnames in activeHostnames until the next enable/disable.
 	c.refreshActiveHostnamesLocked()
 	c.savePhishletsLocked()
 	return nil
@@ -877,7 +867,6 @@ func (c *Config) DeleteSubPhishlet(site string) error {
 
 func (c *Config) LoadSubPhishlets() {
 	var subphishlets []*SubPhishlet
-	// viper has its own internal lock for UnmarshalKey
 	c.cfg.UnmarshalKey(CFG_SUBPHISHLETS, &subphishlets)
 	for _, spl := range subphishlets {
 		err := c.AddSubPhishlet(spl.Name, spl.ParentName, spl.Params)
@@ -888,7 +877,8 @@ func (c *Config) LoadSubPhishlets() {
 }
 
 func (c *Config) SaveSubPhishlets() {
-	c.mu.RLock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	var subphishlets []*SubPhishlet
 	for _, pl := range c.phishlets {
 		if pl.ParentName != "" {
@@ -900,7 +890,6 @@ func (c *Config) SaveSubPhishlets() {
 			subphishlets = append(subphishlets, spl)
 		}
 	}
-	c.mu.RUnlock()
 
 	c.cfg.Set(CFG_SUBPHISHLETS, subphishlets)
 	if err := c.cfg.WriteConfig(); err != nil {
@@ -922,8 +911,6 @@ func (c *Config) CleanUp() {
 			delete(c.phishletConfig, k)
 		}
 	}
-	// [FIX] also prune phishletNames for phishlets that no longer exist —
-	// previously CleanUp left stale names behind.
 	var kept []string
 	for _, name := range c.phishletNames {
 		if _, ok := c.phishlets[name]; ok {
@@ -931,6 +918,7 @@ func (c *Config) CleanUp() {
 		}
 	}
 	c.phishletNames = kept
+	c.refreshActiveHostnamesLocked()
 	c.savePhishletsLocked()
 }
 
@@ -939,7 +927,9 @@ func (c *Config) AddLure(site string, l *Lure) {
 	defer c.mu.Unlock()
 	c.lures = append(c.lures, l)
 	c.lureIds = append(c.lureIds, GenRandomToken())
+	c.refreshActiveHostnamesLocked()
 	c.cfg.Set(CFG_LURES, c.lures)
+	c.cfg.Set(CFG_LURE_IDS, c.lureIds)
 	if err := c.cfg.WriteConfig(); err != nil {
 		log.Warning("config: WriteConfig failed: %v", err)
 	}
@@ -952,6 +942,7 @@ func (c *Config) SetLure(index int, l *Lure) error {
 		return fmt.Errorf("index out of bounds: %d", index)
 	}
 	c.lures[index] = l
+	c.refreshActiveHostnamesLocked()
 	c.cfg.Set(CFG_LURES, c.lures)
 	if err := c.cfg.WriteConfig(); err != nil {
 		log.Warning("config: WriteConfig failed: %v", err)
@@ -969,6 +960,7 @@ func (c *Config) DeleteLure(index int) error {
 	c.lureIds = append(c.lureIds[:index], c.lureIds[index+1:]...)
 	c.refreshActiveHostnamesLocked()
 	c.cfg.Set(CFG_LURES, c.lures)
+	c.cfg.Set(CFG_LURE_IDS, c.lureIds)
 	if err := c.cfg.WriteConfig(); err != nil {
 		log.Warning("config: WriteConfig failed: %v", err)
 	}
@@ -994,6 +986,7 @@ func (c *Config) DeleteLures(index []int) []int {
 		c.lureIds = tlureIds
 		c.refreshActiveHostnamesLocked()
 		c.cfg.Set(CFG_LURES, c.lures)
+		c.cfg.Set(CFG_LURE_IDS, c.lureIds)
 		if err := c.cfg.WriteConfig(); err != nil {
 			log.Warning("config: WriteConfig failed: %v", err)
 		}
@@ -1010,8 +1003,7 @@ func (c *Config) GetLure(index int) (*Lure, error) {
 	return c.lures[index], nil
 }
 
-// [LOCK] GetLuresSnapshot returns a shallow copy of the lures slice so callers
-// can iterate without racing AddLure / DeleteLure / SetLure.
+// GetLuresSnapshot returns a shallow copy of the lures slice.
 func (c *Config) GetLuresSnapshot() []*Lure {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1027,7 +1019,11 @@ func (c *Config) GetLureByPath(site string, host string, path string) (*Lure, er
 		if l.Phishlet == site {
 			pl, err := c.getPhishletLocked(site)
 			if err == nil {
-				if host == l.Hostname || host == pl.GetLandingPhishHost() {
+				domain := ""
+				if pc, ok := c.phishletConfig[site]; ok {
+					domain = pc.Hostname
+				}
+				if host == l.Hostname || host == pl.GetLandingPhishHost(domain) {
 					if l.Path == path {
 						return l, nil
 					}
@@ -1044,8 +1040,7 @@ func (c *Config) GetPhishlet(site string) (*Phishlet, error) {
 	return c.getPhishletLocked(site)
 }
 
-// GetPhishletNames returns a copy of the phishlet name slice so callers can
-// iterate without racing a concurrent AddPhishlet/DeleteSubPhishlet.
+// GetPhishletNames returns a copy of the phishlet name slice.
 func (c *Config) GetPhishletNames() []string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1054,10 +1049,7 @@ func (c *Config) GetPhishletNames() []string {
 	return out
 }
 
-// [LOCK] GetPhishletsSnapshot returns a shallow copy of the phishlets map.
-// Handlers that need to iterate every phishlet (getPhishletByPhishHost,
-// handleSession, etc.) use this instead of ranging c.phishlets directly, so
-// they don't race a concurrent AddPhishlet/DeleteSubPhishlet.
+// GetPhishletsSnapshot returns a shallow copy of the phishlets map.
 func (c *Config) GetPhishletsSnapshot() map[string]*Phishlet {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1068,10 +1060,6 @@ func (c *Config) GetPhishletsSnapshot() map[string]*Phishlet {
 	return out
 }
 
-// [FIX] return false when the hostname is empty — callers that check only
-// `ok` (like getPhishletByPhishHost) would otherwise build combineHost with
-// an empty domain and never match a real host, silently failing rather than
-// treating the phishlet as unconfigured.
 func (c *Config) GetSiteDomain(site string) (string, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1081,10 +1069,6 @@ func (c *Config) GetSiteDomain(site string) (string, bool) {
 	return "", false
 }
 
-// [FIX] same — return false when unauth_url is empty. PhishletConfig
-// auto-creates empty entries via IsSiteEnabled/IsSiteHidden, so a phishlet
-// with no configured unauth_url previously returned ("", true), forcing
-// callers like serveDecoy to check `u != ""` explicitly.
 func (c *Config) GetSiteUnauthUrl(site string) (string, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1094,9 +1078,6 @@ func (c *Config) GetSiteUnauthUrl(site string) (string, bool) {
 	return "", false
 }
 
-// [LOCK] GetGeneralUnauthUrl returns the global unauth_url (the fallback used
-// when a phishlet has no per-site unauth_url configured). Replaces the direct
-// p.cfg.general.UnauthUrl field reads in http_proxy.go / tier2.go.
 func (c *Config) GetGeneralUnauthUrl() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
