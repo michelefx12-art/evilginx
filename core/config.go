@@ -158,6 +158,28 @@ func NewConfig(cfg_dir string, path string) (*Config, error) {
 		c.cfg.Set("general.fingerprint", "chrome")
 		c.general.Fingerprint = "chrome"
 	}
+	// [FIX] validate fingerprint on load — a hand-edited config.json with an
+	// invalid value would silently fail later in getFingerprintRT. Reset to
+	// the default instead of letting the invalid value propagate.
+	if c.general.Fingerprint != "off" && !stringExists(c.general.Fingerprint, FINGERPRINT_TYPES) {
+		log.Warning("config: invalid fingerprint %q — resetting to 'chrome'", c.general.Fingerprint)
+		c.cfg.Set("general.fingerprint", "chrome")
+		c.general.Fingerprint = "chrome"
+	}
+
+	// [FIX] default + validate obfuscation_javascript on load — same rationale
+	// as fingerprint. obfuscateJS()'s switch has a `default: return script`
+	// branch, so an invalid level means every response ships un-obfuscated
+	// JS with no warning.
+	if c.general.ObfuscateJS == "" {
+		c.cfg.Set("general.obfuscation_javascript", "off")
+		c.general.ObfuscateJS = "off"
+	}
+	if !stringExists(c.general.ObfuscateJS, OBFUSCATION_LEVELS) {
+		log.Warning("config: invalid obfuscation_javascript %q — resetting to 'off'", c.general.ObfuscateJS)
+		c.cfg.Set("general.obfuscation_javascript", "off")
+		c.general.ObfuscateJS = "off"
+	}
 
 	c.cfg.UnmarshalKey(CFG_BLACKLIST, &c.blacklistConfig)
 
@@ -342,9 +364,17 @@ func (c *Config) SetProxyAddress(address string) {
 	c.cfg.WriteConfig()
 }
 
+// [FIX] SetProxyPort previously wrote c.cfg.Set(CFG_PROXY, c.proxyConfig.Port) —
+// the bare int, not the ProxyConfig struct. That replaced the entire "proxy"
+// object in config.json with a number (e.g. "proxy": 8080). On next restart,
+// UnmarshalKey(CFG_PROXY, &c.proxyConfig) failed on the type mismatch and the
+// whole proxy config was lost (type, address, username, password all empty).
+// The bug only survived if another proxy command (e.g. `proxy enable`) ran
+// afterward, because every other setter calls Set(CFG_PROXY, c.proxyConfig)
+// with the full struct and rewrote it. Fix: use c.proxyConfig, not .Port.
 func (c *Config) SetProxyPort(port int) {
 	c.proxyConfig.Port = port
-	c.cfg.Set(CFG_PROXY, c.proxyConfig.Port)
+	c.cfg.Set(CFG_PROXY, c.proxyConfig)
 	log.Info("proxy port set to: %d", port)
 	c.cfg.WriteConfig()
 }
@@ -694,6 +724,7 @@ func (c *Config) DeleteLure(index int) error {
 	} else {
 		return fmt.Errorf("index out of bounds: %d", index)
 	}
+	c.refreshActiveHostnames()
 	c.cfg.Set(CFG_LURES, c.lures)
 	c.cfg.WriteConfig()
 	return nil
@@ -714,6 +745,7 @@ func (c *Config) DeleteLures(index []int) []int {
 	if len(di) > 0 {
 		c.lures = tlures
 		c.lureIds = tlureIds
+		c.refreshActiveHostnames()
 		c.cfg.Set(CFG_LURES, c.lures)
 		c.cfg.WriteConfig()
 	}
@@ -756,16 +788,24 @@ func (c *Config) GetPhishletNames() []string {
 	return c.phishletNames
 }
 
+// [FIX] return false when the hostname is empty — callers that check only
+// `ok` (like getPhishletByPhishHost) would otherwise build combineHost with
+// an empty domain and never match a real host, silently failing rather than
+// treating the phishlet as unconfigured.
 func (c *Config) GetSiteDomain(site string) (string, bool) {
-	if o, ok := c.phishletConfig[site]; ok {
-		return o.Hostname, ok
+	if o, ok := c.phishletConfig[site]; ok && o.Hostname != "" {
+		return o.Hostname, true
 	}
 	return "", false
 }
 
+// [FIX] same — return false when unauth_url is empty. PhishletConfig
+// auto-creates empty entries via IsSiteEnabled/IsSiteHidden, so a phishlet
+// with no configured unauth_url previously returned ("", true), forcing
+// callers like serveDecoy to check `u != ""` explicitly.
 func (c *Config) GetSiteUnauthUrl(site string) (string, bool) {
-	if o, ok := c.phishletConfig[site]; ok {
-		return o.UnauthUrl, ok
+	if o, ok := c.phishletConfig[site]; ok && o.UnauthUrl != "" {
+		return o.UnauthUrl, true
 	}
 	return "", false
 }
