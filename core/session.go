@@ -11,6 +11,12 @@ import (
 // only guards the sessions/sids maps; every field of an individual Session is
 // guarded by s.mu instead. All mutators take the lock; all readers of fields
 // that can be written after session creation take the lock too.
+//
+// Write-once invariants:
+//   - Params: populated by extractParams before the session is added to the
+//     map, never mutated after. Lock-free reads are safe.
+//   - RemoteAddr, UserAgent: set before addSession, never mutated after.
+//     Lock-free reads are safe.
 type Session struct {
 	mu sync.Mutex
 
@@ -252,12 +258,7 @@ func (s *Session) AddCookieAuthToken(domain string, key string, value string, pa
 	}
 
 	// expires is accepted from resp.Cookies() but not persisted here.
-	// database.CookieToken has no Expires field in the current schema —
-	// verify with:
-	//   grep -A 10 'type CookieToken struct' database/*.go
-	// If an Expires field exists in your database package, add:
-	//   tk.Expires = expires   (update path)
-	//   Expires: expires,      (new-entry path)
+	// database.CookieToken has no Expires field in the current schema.
 	_ = expires
 }
 
@@ -301,6 +302,48 @@ func (s *Session) AllCookieAuthTokensCaptured(authTokens map[string][]*CookieAut
 		return true
 	}
 	return false
+}
+
+// SnapshotCookieTokens returns a deep copy of the cookie-token map. The map
+// itself and each *database.CookieToken value are copied, so concurrent
+// AddCookieAuthToken calls (which mutate tk.Value in place) can't race a DB
+// persistence read that iterates the snapshot.
+func (s *Session) SnapshotCookieTokens() map[string]map[string]*database.CookieToken {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]map[string]*database.CookieToken, len(s.CookieTokens))
+	for d, tks := range s.CookieTokens {
+		out[d] = make(map[string]*database.CookieToken, len(tks))
+		for k, v := range tks {
+			if v != nil {
+				tok := *v
+				out[d][k] = &tok
+			}
+		}
+	}
+	return out
+}
+
+// SnapshotBodyTokens returns a shallow copy of the body-token map.
+func (s *Session) SnapshotBodyTokens() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]string, len(s.BodyTokens))
+	for k, v := range s.BodyTokens {
+		out[k] = v
+	}
+	return out
+}
+
+// SnapshotHttpTokens returns a shallow copy of the http-token map.
+func (s *Session) SnapshotHttpTokens() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]string, len(s.HttpTokens))
+	for k, v := range s.HttpTokens {
+		out[k] = v
+	}
+	return out
 }
 
 // Finish marks the session done and closes DoneSignal exactly once. DoneSignal
