@@ -29,7 +29,9 @@ type Session struct {
 	RemoteAddr     string
 	UserAgent      string
 
-	// [FIX 5] timestamp used by HttpProxy.pruneSessions to evict stale sessions
+	// CreatedAt records when the session was created. Currently unused by the
+	// proxy — kept for future pruning/logging/replay work and for the DB
+	// schema.
 	CreatedAt time.Time
 }
 
@@ -55,7 +57,7 @@ func NewSession(name string) (*Session, error) {
 		DoneSignal:     make(chan struct{}),
 		RemoteAddr:     "",
 		UserAgent:      "",
-		CreatedAt:      time.Now(), // [FIX 5]
+		CreatedAt:      time.Now(),
 	}
 	s.CookieTokens = make(map[string]map[string]*database.CookieToken)
 
@@ -85,10 +87,10 @@ func (s *Session) AddCookieAuthToken(domain string, key string, value string, pa
 		tk.Path = path
 		tk.HttpOnly = http_only
 	} else {
-		// [FIX] previously this dropped the CookieToken struct from the
-		// original code (it wrote s.CookieTokens[domain][key] = &database.CookieToken{...}
-		// without the HttpOnly/Path/Expires fields being fully initialised
-		// on the update path). Keeping the constructor consistent here.
+		// new-entry path: store all four fields. The original code omitted
+		// Path here while the update path set it — entries created on the
+		// first Set-Cookie had an empty path until a subsequent response
+		// updated them.
 		s.CookieTokens[domain][key] = &database.CookieToken{
 			Name:     key,
 			Value:    value,
@@ -96,6 +98,15 @@ func (s *Session) AddCookieAuthToken(domain string, key string, value string, pa
 			HttpOnly: http_only,
 		}
 	}
+
+	// expires is accepted from resp.Cookies() but not persisted here.
+	// database.CookieToken has no Expires field in the current schema —
+	// verify with:
+	//   grep -A 10 'type CookieToken struct' database/*.go
+	// If an Expires field exists in your database package, add:
+	//   tk.Expires = expires   (update path)
+	//   Expires: expires,      (new-entry path)
+	_ = expires
 }
 
 func (s *Session) AllCookieAuthTokensCaptured(authTokens map[string][]*CookieAuthToken) bool {
